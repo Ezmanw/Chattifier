@@ -21,6 +21,7 @@ libadb = "3.1.1"
 conscrypt = "2.5.3"
 bouncycastle = "1.81"
 junit = "4.13.2"
+robolectric = "4.18.1"
 playServicesWearable = "19.0.0"
 wearCompose = "1.5.0"
 wearInput = "1.2.0"
@@ -59,6 +60,9 @@ conscrypt = { group = "org.conscrypt", name = "conscrypt-android", version.ref =
 bouncycastle-pkix = { group = "org.bouncycastle", name = "bcpkix-jdk15to18", version.ref = "bouncycastle" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
+compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
 
 # Wear OS: the watch app, and the phone side of the watch <-> phone link.
 play-services-wearable = { group = "com.google.android.gms", name = "play-services-wearable", version.ref = "playServicesWearable" }

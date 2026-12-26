@@ -138,17 +138,19 @@ class AdbActivator(private val context: Context, private val scope: CoroutineSco
      */
     @Synchronized
     private fun ensureAlive(timeoutMs: Long = 6_000): Boolean {
-        if (manager.isConnected && probe()) return true
+        if (manager.isConnected && (System.currentTimeMillis() - lastGood < 5_000 || probe())) return true
         runCatching { manager.close() }
         return runCatching { manager.connectTls(context, timeoutMs) }
             .onFailure { log("connect: ${it.message}") }
             .getOrDefault(false)
-            .also { if (it) log("Connected to wireless debugging") }
+            .also { if (it) { lastGood = System.currentTimeMillis(); log("Connected to wireless debugging") } }
     }
 
+    /** When the link last carried a complete reply, so back-to-back taps don't each pay for a probe. */
+    @Volatile private var lastGood = 0L
+
     /** Raw liveness check: a trivial command over the current connection. */
-    private fun probe(): Boolean =
-        runCatching { manager.openStream("shell:true").use { it.openInputStream().read() }; true }.getOrDefault(false)
+    private fun probe(): Boolean = runCatching { guarded(4_000) { exchange("true") } }.isSuccess
 
     private suspend fun tryConnect(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) { ensureAlive(timeoutMs) }
 
@@ -198,47 +200,34 @@ class AdbActivator(private val context: Context, private val scope: CoroutineSco
         applyFixes(i + 1)
     }
 
+    /** True when a link is already open; never waits for one. */
+    val linked: Boolean get() = runCatching { manager.isConnected }.getOrDefault(false)
+
     /** True once we hold a wireless-debugging connection (paired earlier). */
     suspend fun ensureConnected(): Boolean = tryConnect(5_000)
 
-    /** Runs a shell command with ADB (shell-user) rights. Returns success and combined output. */
+    /** Runs a shell command with ADB (shell-user) rights. Returns whether it exited 0, and its output. */
     @Synchronized
-    fun runShell(command: String): Pair<Boolean, String> = shell(command)
-
-    /**
-     * A PNG screenshot of the main display, taken through ADB. Reads the PNG base64-encoded over a
-     * shell stream rather than as raw binary over exec: — binary exec streams close early on some
-     * ROMs ("stream closed"). Reconnects and retries once if the connection has dropped.
-     */
-    /**
-     * A PNG screenshot of the main display. A watchdog bounds the whole thing: the ~0.5 MB transfer
-     * can stall on a marginal wireless link and the stream read has no timeout of its own, so if it
-     * overruns we close the connection (which unblocks the read) and fail instead of hanging forever.
-     */
-    fun screenshot(timeoutMs: Long = 15_000): ByteArray {
-        var result: ByteArray? = null
-        var err: Throwable? = null
-        val worker = Thread { try { result = screenshotSync() } catch (t: Throwable) { err = t } }.apply { isDaemon = true; start() }
-        worker.join(timeoutMs)
-        if (worker.isAlive) {
-            runCatching { manager.close() } // not synchronized, so it unblocks the stalled read
-            worker.join(3_000)
-            throw IllegalStateException("Screenshot timed out — the wireless-debugging link is too slow or unstable.")
-        }
-        err?.let { throw it }
-        return result ?: error("Screenshot produced nothing")
+    fun runShell(command: String, timeoutMs: Long = 60_000): Pair<Boolean, String> {
+        val (code, out) = command(command, timeoutMs)
+        return (code == 0) to out.trim()
     }
 
+    /**
+     * A PNG screenshot of the main display. Sent base64-encoded because binary exec: streams close
+     * early on some ROMs.
+     */
     @Synchronized
-    private fun screenshotSync(): ByteArray = withStream("shell:screencap -p | base64") { stream ->
-        val b64 = stream.openInputStream().bufferedReader().readText().replace(Regex("\\s"), "")
-        require(b64.isNotEmpty()) { "screencap returned nothing" }
+    fun screenshot(timeoutMs: Long = 15_000): ByteArray {
+        val (code, out) = command("screencap -p | base64", timeoutMs)
+        require(code == 0) { "screencap failed: ${out.take(200)}" }
+        val b64 = out.lineSequence().map { it.trim() }.filter { l -> l.isNotEmpty() && l.all { it.isLetterOrDigit() || it in "+/=" } }.joinToString("")
         val raw = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
         // Foldables (e.g. this razr) print "[Warning] Multiple displays..." to stdout before the
         // PNG, corrupting it. Trim anything before the PNG signature.
         val start = indexOfPng(raw)
         require(start >= 0 && raw.size - start > 100) { "screencap did not produce a PNG" }
-        if (start == 0) raw else raw.copyOfRange(start, raw.size)
+        return if (start == 0) raw else raw.copyOfRange(start, raw.size)
     }
 
     private fun indexOfPng(b: ByteArray): Int {
@@ -250,34 +239,63 @@ class AdbActivator(private val context: Context, private val scope: CoroutineSco
         return -1
     }
 
-    private fun shell(command: String): Pair<Boolean, String> = withStream("shell:$command; echo __EXIT=\$?") { stream ->
-        val text = stream.openInputStream().bufferedReader().readText()
-        val code = Regex("__EXIT=(\\d+)").findAll(text).lastOrNull()?.groupValues?.get(1)?.toIntOrNull() ?: 1
-        val clean = text.replace(Regex("__EXIT=\\d+\\s*"), "").trim()
+    private fun shell(command: String): Pair<Boolean, String> {
+        val (code, out) = command(command, 30_000)
+        val clean = out.trim()
         val bad = clean.contains("Exception", true) || clean.contains("Permission denial", true) || clean.contains("Unknown", false)
-        (code == 0 && !bad) to clean
+        return (code == 0 && !bad) to clean
+    }
+
+    /** Runs [command], reconnecting first if the link has dropped. Never runs it twice. */
+    @Synchronized
+    private fun command(command: String, timeoutMs: Long): Pair<Int, String> {
+        if (!ensureAlive()) error("Not connected to wireless debugging")
+        return try {
+            guarded(timeoutMs) { exchange(command) }.also { lastGood = System.currentTimeMillis() }
+        } catch (e: Exception) {
+            log("adb '${command.take(24)}': ${e.message}")
+            lastGood = 0
+            throw e
+        }
     }
 
     /**
-     * Opens an ADB stream and runs [body] on it, reconnecting and retrying once if the link has
-     * gone stale ("stream closed"). Every ADB op goes through this so a dropped socket self-heals
-     * instead of failing a tool call.
+     * One command, one reply. We never wait for the stream to end: AdbStream.read() either throws
+     * "Stream closed" on a perfectly normal end, or, if the phone closed the stream while data was
+     * still queued, waits forever. So the command prints an end marker and we stop reading there.
      */
-    @Synchronized
-    private fun <T> withStream(service: String, body: (io.github.muntashirakon.adb.AdbStream) -> T): T {
-        var last: Exception? = null
-        repeat(2) { attempt ->
-            try {
-                if (!ensureAlive()) error("not connected to wireless debugging")
-                return manager.openStream(service).use { body(it) }
-            } catch (e: Exception) {
-                last = e
-                log("adb '${service.substringBefore(' ').take(24)}' try ${attempt + 1}: ${e.message}")
-                runCatching { manager.close() }
+    private fun exchange(command: String): Pair<Int, String> =
+        manager.openStream("shell:$command\necho $MARK\$?__").use { stream ->
+            val input = stream.openInputStream()
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(1 shl 16)
+            var tail = ""
+            while (true) {
+                val n = try { input.read(buf) } catch (e: java.io.IOException) { if (stream.isClosed) -1 else throw e }
+                if (n < 0) break
+                out.write(buf, 0, n)
+                tail = (tail + String(buf, maxOf(0, n - 8), minOf(8, n), Charsets.ISO_8859_1)).takeLast(8)
+                if ("__" in tail) {
+                    AdbReply.parse(out.toString("UTF-8"), MARK)?.let { return@use it }
+                }
             }
+            AdbReply.parse(out.toString("UTF-8"), MARK) ?: throw java.io.IOException("The wireless-debugging link dropped")
         }
-        throw IllegalStateException(last?.message ?: "ADB stream failed")
+
+    /** Stream reads have no timeout of their own; closing the connection is what unblocks them. */
+    private fun <T> guarded(timeoutMs: Long, body: () -> T): T {
+        val expired = java.util.concurrent.atomic.AtomicBoolean(false)
+        val timer = watchdog.schedule({ expired.set(true); runCatching { manager.close() } }, timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        try {
+            return body()
+        } catch (e: Exception) {
+            throw if (expired.get()) IllegalStateException("Timed out. The wireless-debugging link is too slow or the command didn't finish.") else e
+        } finally {
+            timer.cancel(false)
+        }
     }
+
+    private val watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "adb-watchdog").apply { isDaemon = true } }
 
     fun openWirelessDebugging() {
         val fragment = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
@@ -348,5 +366,18 @@ class AdbActivator(private val context: Context, private val scope: CoroutineSco
 
     companion object {
         private const val TAG = "AdbActivator"
+        private const val MARK = "__EXIT="
+    }
+}
+
+internal object AdbReply {
+    /** Splits "output…__EXIT=0__" into exit code and output, or null while the end marker is missing. */
+    fun parse(raw: String, mark: String): Pair<Int, String>? {
+        val at = raw.lastIndexOf(mark)
+        if (at < 0) return null
+        val rest = raw.substring(at + mark.length)
+        val end = rest.indexOf("__")
+        val code = if (end < 0) null else rest.substring(0, end).toIntOrNull()
+        return code?.let { it to raw.substring(0, at).replace("\r\n", "\n") }
     }
 }

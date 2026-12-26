@@ -60,7 +60,7 @@ fun WelcomeScreen(onGetModel: () -> Unit, onSkip: () -> Unit) {
         Spacer(Modifier.size(40.dp))
         Text("Your AI, on your phone", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Medium)
         Text(
-            "Chat, talk, show it photos, audio and video, and let it code in the background. Nothing leaves this device.",
+            "Chat, talk, show it photos, audio and video, and let it code in the background. Everything runs on this device unless you choose an online model.",
             style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 12.dp, bottom = 32.dp),
         )

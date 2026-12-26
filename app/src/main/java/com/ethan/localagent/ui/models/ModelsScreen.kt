@@ -43,7 +43,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
@@ -62,7 +61,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,11 +84,11 @@ import com.ethan.localagent.hf.HfModel
 import com.ethan.localagent.hf.HuggingFace
 import com.ethan.localagent.hf.Suggestion
 import com.ethan.localagent.util.Media
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.File
 
 data class SearchState(
     val query: String = "",
@@ -178,6 +176,7 @@ fun ModelsScreen(vm: ModelsViewModel = viewModel()) {
     val settings by ctx.app.prefs.settings.collectAsStateWithLifecycle(null)
     var tab by rememberSaveable { mutableStateOf(if (models.isEmpty()) 1 else 0) }
     var tokenDialog by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf<ModelEntry?>(null) }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::import) }
 
     LaunchedEffect(Unit) { if (search.results.isEmpty() && search.query.isEmpty()) vm.search("litert-community") }
@@ -185,7 +184,7 @@ fun ModelsScreen(vm: ModelsViewModel = viewModel()) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Models") },
+                title = { Text("Models", style = MaterialTheme.typography.headlineMedium) },
                 actions = {
                     IconButton(onClick = { importer.launch(arrayOf("*/*")) }) { Icon(Icons.Rounded.FileOpen, "Import a model file") }
                     IconButton(onClick = { tokenDialog = true }) { Icon(Icons.Rounded.Key, "Hugging Face token") }
@@ -209,7 +208,7 @@ fun ModelsScreen(vm: ModelsViewModel = viewModel()) {
                     if (models.isEmpty()) item {
                         Text("Nothing downloaded yet. Pick one from Hugging Face.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    items(models, key = { it.id }) { m -> InstalledCard(m, active = m.id == settings?.activeModelId, onUse = { vm.use(m) }, onDelete = { vm.delete(m) }) }
+                    items(models, key = { it.id }) { m -> InstalledCard(m, active = m.id == settings?.activeModelId, onUse = { vm.use(m) }, onDelete = { deleting = m }) }
                 } else {
                     item { SearchField(search.query, onSearch = vm::search) }
                     if (search.query.isBlank() || search.query == "litert-community") {
@@ -226,6 +225,16 @@ fun ModelsScreen(vm: ModelsViewModel = viewModel()) {
                 }
             }
         }
+    }
+
+    deleting?.let { m ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete ${m.name}?") },
+            text = { Text("This frees ${Formatter.formatShortFileSize(ctx, m.sizeBytes)}. You'd have to download it again to use it.") },
+            confirmButton = { TextButton(onClick = { vm.delete(m); deleting = null }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Keep") } },
+        )
     }
 
     if (tokenDialog) {
@@ -265,7 +274,7 @@ private fun SearchField(initial: String, onSearch: (String) -> Unit) {
 @Composable
 private fun DownloadCard(t: DownloadTask, vm: ModelsViewModel) {
     val ctx = LocalContext.current
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+    Card(shape = MaterialTheme.shapes.large, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -302,7 +311,7 @@ private fun DownloadCard(t: DownloadTask, vm: ModelsViewModel) {
 @Composable
 private fun InstalledCard(m: ModelEntry, active: Boolean, onUse: () -> Unit, onDelete: () -> Unit) {
     val ctx = LocalContext.current
-    Card(colors = CardDefaults.cardColors(containerColor = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow)) {
+    Card(shape = MaterialTheme.shapes.large, colors = CardDefaults.cardColors(containerColor = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -331,8 +340,8 @@ private fun CapabilityRow(vision: Boolean, audio: Boolean, npu: String?, audioOn
 @Composable
 private fun SuggestionCard(s: Suggestion, installed: Boolean, downloading: Boolean, onGet: () -> Unit) {
     val ctx = LocalContext.current
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Card(shape = MaterialTheme.shapes.large, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(s.title, style = MaterialTheme.typography.titleMedium)
                 Text(s.blurb, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -351,7 +360,7 @@ private fun SuggestionCard(s: Suggestion, installed: Boolean, downloading: Boole
 @Composable
 private fun ResultCard(r: HfModel, expanded: Boolean, files: List<HfFile>?, onToggle: () -> Unit, onGet: (HfFile) -> Unit) {
     val ctx = LocalContext.current
-    Card(onClick = onToggle, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+    Card(onClick = onToggle, shape = MaterialTheme.shapes.large, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {

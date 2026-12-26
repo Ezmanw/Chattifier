@@ -19,6 +19,14 @@
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
 
+    <!-- So the agent can find and open the user's apps by name. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".LocalAgentApp"
         android:allowBackup="false"
@@ -61,6 +69,20 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs a user-started on-device coding agent and its Linux shell in the background." />
+        </service>
+
+        <!-- Lets the agent read and use the screen, only while the user has it switched on. -->
+        <service
+            android:name=".phone.ScreenService"
+            android:exported="false"
+            android:label="@string/screen_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screen_service" />
         </service>
 
         <!-- Woken by Google Play services when the watch app asks a question. -->

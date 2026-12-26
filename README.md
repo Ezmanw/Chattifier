@@ -7,7 +7,10 @@ A native Material 3 Expressive Android app for running AI models fully on your p
 - **Voice mode** with M3 shape morphing: speech-to-speech models (LFM2.5-Audio) talk back in their own voice; other models use Kokoro neural TTS
 - **Hugging Face downloads** with resume, plus bundles (GGUF + encoders, speech models)
 - **Code mode**: a background coding agent with a built-in Alpine Linux shell (PRoot), permission modes (Ask / Allow edits / Always allow), notification approvals, persistent sessions, and the ability to send it notes while it's still working
-- **Phone control**: over the same wireless-debugging link the agent can see your screen, take screenshots, tap, swipe, type and launch apps — so it can drive your phone (e.g. do your homework in an app) with no PC
+- **Long jobs**: the agent plans the work, keeps a checklist, and starts a fresh conversation from its own notes when a small model runs out of memory, so it can finish a whole project
+- **OpenCode engine**: optionally run the real [OpenCode](https://opencode.ai) in the built-in shell, with its free online models. Your prompts and code go to OpenCode's servers in this mode
+- **Web access**: the on-device agent can search the web and read pages
+- **Phone control**: an accessibility service lets the agent read the screen, tap buttons by name, scroll, type, take screenshots and open apps, with no PC. Wireless debugging is the fallback
 - **Wear OS**: ask from your watch by voice or keyboard, or from a watch-face complication. The watch sends the question to the phone over Bluetooth (Wear OS Data Layer), the phone's local model answers, and the reply comes back as text and speech (Kokoro rendered on the phone, or the watch's own voice). Works with no mobile data or Wi‑Fi
 - **Background activation**: Shizuku-style pairing with the phone's own wireless debugging to lift battery and background limits
 

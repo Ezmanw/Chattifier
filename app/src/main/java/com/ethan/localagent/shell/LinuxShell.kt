@@ -36,14 +36,22 @@ sealed interface ShellState {
 
 data class CommandResult(val exitCode: Int, val output: String, val timedOut: Boolean = false)
 
+/** What the agents need from a Linux system. */
+interface LinuxGuest {
+    val ready: Boolean
+    val rootfs: File
+    suspend fun run(command: String, workingDir: String, timeoutMs: Long = 120_000, onLine: ((String) -> Unit)? = null): CommandResult
+    fun spawn(command: String, workingDir: String, env: Map<String, String>): Process
+}
+
 /**
  * The built-in Linux userland: Termux's PRoot (shipped as native libs, so Android lets us execute
  * it) running an Alpine Linux root filesystem kept in app storage. Shared storage is bound at the
  * same paths as on Android, so the agent and the user talk about files the same way.
  */
-class LinuxShell(private val context: Context, private val http: OkHttpClient, private val scope: CoroutineScope) {
+class LinuxShell(private val context: Context, private val http: OkHttpClient, private val scope: CoroutineScope) : LinuxGuest {
     private val home = File(context.filesDir, "linux")
-    val rootfs = File(home, "rootfs")
+    override val rootfs = File(home, "rootfs")
     private val tmp = File(home, "tmp")
     private val marker = File(home, ".installed-v1")
     private val libDir = context.applicationInfo.nativeLibraryDir
@@ -60,7 +68,7 @@ class LinuxShell(private val context: Context, private val http: OkHttpClient, p
         else -> ShellState.NotInstalled
     }
 
-    val ready: Boolean get() = _state.value == ShellState.Ready
+    override val ready: Boolean get() = _state.value == ShellState.Ready
 
     fun install() {
         if (_state.value == ShellState.Ready || _state.value is ShellState.Installing || _state.value == ShellState.Unsupported) return
@@ -129,16 +137,21 @@ class LinuxShell(private val context: Context, private val http: OkHttpClient, p
     }
 
     /** Runs [command] with bash (sh before tools are installed) inside the guest. */
-    suspend fun run(
+    override suspend fun run(
         command: String,
         workingDir: String,
-        timeoutMs: Long = 120_000,
-        onLine: ((String) -> Unit)? = null,
+        timeoutMs: Long,
+        onLine: ((String) -> Unit)?,
     ): CommandResult = withContext(Dispatchers.IO) {
         val process = start(command, workingDir)
         val out = StringBuilder()
         val reader = launchReader(process, out, onLine)
-        val finished = withTimeoutOrNull(timeoutMs) { runInterruptible { process.waitFor() } }
+        val finished = try {
+            withTimeoutOrNull(timeoutMs) { runInterruptible { process.waitFor() } }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            process.destroy() // the user pressed Stop, so the command stops too
+            throw e
+        }
         if (finished == null) {
             process.destroy()
             if (!process.waitFor(3, TimeUnit.SECONDS)) process.destroyForcibly()
@@ -157,7 +170,10 @@ class LinuxShell(private val context: Context, private val http: OkHttpClient, p
         }
     }
 
-    private fun start(command: String, workingDir: String): Process {
+    /** Starts a long-running program in the guest. The caller owns the process and must stop it. */
+    override fun spawn(command: String, workingDir: String, env: Map<String, String>): Process = start(command, workingDir, env)
+
+    private fun start(command: String, workingDir: String, env: Map<String, String> = emptyMap()): Process {
         val shell = if (rootfs.resolve("bin/bash").exists()) "/bin/bash" else "/bin/sh"
         val argv = mutableListOf(
             "$libDir/libproot.so",
@@ -176,6 +192,9 @@ class LinuxShell(private val context: Context, private val http: OkHttpClient, p
             "/usr/bin/env", "-i",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME=/root", "USER=root", "LANG=C.UTF-8", "TERM=dumb", "GIT_PAGER=cat", "PAGER=cat",
+        )
+        argv += env.map { (k, v) -> "$k=$v" }
+        argv += listOf(
             shell, "-lc", command,
         )
         return ProcessBuilder(argv)

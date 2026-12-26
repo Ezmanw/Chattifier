@@ -1,6 +1,6 @@
 package com.ethan.localagent.agent
 
-import com.ethan.localagent.shell.LinuxShell
+import com.ethan.localagent.shell.LinuxGuest
 import com.google.ai.edge.litertlm.OpenApiTool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,7 +11,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
 
-enum class ToolKind { READ, EDIT, COMMAND, PHONE }
+enum class ToolKind { READ, EDIT, COMMAND, PHONE, WEB }
 
 /** A tool the agent can call. Schemas follow the OpenAPI function format LiteRT-LM expects. */
 data class AgentTool(
@@ -61,8 +61,14 @@ val AGENT_TOOLS = listOf(
         listOf(AgentTool.Param("pattern", "string", "Regular expression"), AgentTool.Param("path", "string", "Folder to search, default '.'", required = false)),
     ),
     AgentTool(
-        "write_file", "Create or overwrite a file with the given content.", ToolKind.EDIT,
-        listOf(AgentTool.Param("path", "string", "File relative to the project root"), AgentTool.Param("content", "string", "The whole new file content")),
+        // The argument is "text", not "content": Gemma writes arguments in alphabetical order, and
+        // the path has to come first so a call that gets cut off can still be saved and continued.
+        "write_file", "Create or overwrite a file. At most about 120 lines per call; add the rest with append_file.", ToolKind.EDIT,
+        listOf(AgentTool.Param("path", "string", "File relative to the project root"), AgentTool.Param("text", "string", "The file's text")),
+    ),
+    AgentTool(
+        "append_file", "Add text to the end of a file. Use it to continue a long file after write_file.", ToolKind.EDIT,
+        listOf(AgentTool.Param("path", "string", "File relative to the project root"), AgentTool.Param("text", "string", "The next part of the file")),
     ),
     AgentTool(
         "edit_file", "Replace one exact occurrence of old_text with new_text in a file. old_text must match exactly once.", ToolKind.EDIT,
@@ -76,12 +82,16 @@ val AGENT_TOOLS = listOf(
         "run_command", "Run a bash command in the project folder inside the built-in Alpine Linux shell (git, python3, node, npm, ripgrep available). Returns combined output and exit code.", ToolKind.COMMAND,
         listOf(AgentTool.Param("command", "string", "The bash command"), AgentTool.Param("timeout_seconds", "integer", "Default 120, max 1800", required = false)),
     ),
+    AgentTool(
+        "update_plan", "Write or update your checklist for this task. Send the whole list every time.", ToolKind.READ,
+        listOf(AgentTool.Param("steps", "string", "One step per line: '[ ] to do', '[~] doing', '[x] done'")),
+    ),
 )
 
 data class ToolOutcome(val text: String, val ok: Boolean, val diff: String? = null)
 
 /** Executes tool calls against one project folder. Nothing may escape [root]. */
-class ToolRunner(private val root: File, private val shell: LinuxShell) {
+class ToolRunner(private val root: File, private val shell: LinuxGuest) {
     private val canonicalRoot = root.canonicalFile
 
     private fun resolve(path: String?): File {
@@ -99,8 +109,9 @@ class ToolRunner(private val root: File, private val shell: LinuxShell) {
                 "list_files" -> listFiles(resolve(args.str("path")), (args.int("depth") ?: 2).coerceIn(1, 4))
                 "read_file" -> readFile(resolve(args.str("path")), args.int("start_line"), args.int("end_line"))
                 "search" -> search(args.str("pattern") ?: error("pattern is required"), resolve(args.str("path")))
-                "write_file" -> writeFile(resolve(args.str("path")), args.str("content") ?: "")
-                "edit_file" -> editFile(resolve(args.str("path")), args.str("old_text") ?: error("old_text is required"), args.str("new_text") ?: "")
+                "write_file" -> writeFile(file(args), args.text())
+                "append_file" -> appendFile(file(args), args.text())
+                "edit_file" -> editFile(file(args), args.str("old_text") ?: error("old_text is required"), args.str("new_text") ?: "")
                 "run_command" -> runCommand(args.str("command") ?: error("command is required"), (args.int("timeout_seconds") ?: 120).coerceIn(5, 1800))
                 else -> ToolOutcome("Unknown tool '$name'. Available: ${AGENT_TOOLS.joinToString { it.name }}", ok = false)
             }
@@ -108,6 +119,9 @@ class ToolRunner(private val root: File, private val shell: LinuxShell) {
             ToolOutcome("Error: ${e.message}", ok = false)
         }
     }
+
+    private fun file(args: Map<String, Any?>): File = resolve(args.str("path")?.takeIf { it.isNotBlank() } ?: error("path is required"))
+    private fun Map<String, Any?>.text(): String = str("text") ?: str("content") ?: error("text is required")
 
     private fun listFiles(dir: File, depth: Int): ToolOutcome {
         require(dir.isDirectory) { "${rel(dir)} is not a folder" }
@@ -161,6 +175,14 @@ class ToolRunner(private val root: File, private val shell: LinuxShell) {
         return ToolOutcome("Wrote ${rel(f)} (${content.length} chars)", ok = true, diff = "+$added −$removed")
     }
 
+    private fun appendFile(f: File, more: String): ToolOutcome {
+        require(f.isFile) { "${rel(f)} doesn't exist yet. Create it with write_file first." }
+        val before = f.readText()
+        val joined = if (before.isEmpty() || before.endsWith("\n") || more.startsWith("\n")) before + more else before + "\n" + more
+        f.writeText(joined)
+        return ToolOutcome("Added to ${rel(f)}, now ${joined.lines().size} lines", ok = true, diff = "+${more.trimEnd('\n').lines().size} −0")
+    }
+
     private fun editFile(f: File, old: String, new: String): ToolOutcome {
         require(f.isFile) { "${rel(f)} doesn't exist" }
         val text = f.readText()
@@ -185,10 +207,15 @@ class ToolRunner(private val root: File, private val shell: LinuxShell) {
     }
 }
 
-private fun Map<String, Any?>.str(k: String): String? = this[k]?.toString()
-private fun Map<String, Any?>.int(k: String): Int? = when (val v = this[k]) {
+/** Models sometimes send a list where we asked for text; one item per line is what they mean. */
+internal fun Map<String, Any?>.str(k: String): String? = when (val v = this[k]) {
+    null -> null
+    is List<*> -> v.joinToString("\n")
+    else -> v.toString()
+}
+internal fun Map<String, Any?>.int(k: String): Int? = when (val v = this[k]) {
     is Number -> v.toInt()
-    is String -> v.toIntOrNull()
+    is String -> v.trim().toDoubleOrNull()?.toInt()
     else -> null
 }
 

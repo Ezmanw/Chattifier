@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Chattifier</string>
+    <string name="screen_service_label">Chattifier phone control</string>
+    <string name="screen_service_description">Lets the Chattifier agent see what\'s on screen, tap, scroll, type and open apps for you. It\'s used only while a task you started is running with phone control on.</string>
 </resources>

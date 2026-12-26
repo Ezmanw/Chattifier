@@ -23,6 +23,9 @@ enum class PermissionMode(val title: String, val subtitle: String) {
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
+/** Who does the work in Code mode. */
+enum class CodeEngine(val label: String) { LOCAL("On this phone"), OPENCODE("OpenCode") }
+
 /** How the phone answers a question asked on the watch. */
 enum class WearReply(val label: String) { TEXT("Text"), VOICE("Voice"), BOTH("Both") }
 
@@ -44,6 +47,10 @@ data class Settings(
     val onboardingDone: Boolean = false,
     val codeFolder: String? = null,
     val codeModelId: String? = null,
+    val codeEngine: CodeEngine = CodeEngine.LOCAL,
+    /** "provider/model" as OpenCode names it. */
+    val openCodeModel: String? = null,
+    val webAccess: Boolean = true,
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val wearEnabled: Boolean = true,
@@ -77,6 +84,9 @@ class Prefs(private val context: Context) {
         val onboarding = booleanPreferencesKey("onboarding_done")
         val codeFolder = stringPreferencesKey("code_folder")
         val codeModel = stringPreferencesKey("code_model")
+        val codeEngine = stringPreferencesKey("code_engine")
+        val openCodeModel = stringPreferencesKey("opencode_model")
+        val webAccess = booleanPreferencesKey("web_access")
         val theme = stringPreferencesKey("theme")
         val dynamicColor = booleanPreferencesKey("dynamic_color")
         val wearEnabled = booleanPreferencesKey("wear_enabled")
@@ -109,6 +119,9 @@ class Prefs(private val context: Context) {
             onboardingDone = this[K.onboarding] ?: false,
             codeFolder = this[K.codeFolder],
             codeModelId = this[K.codeModel],
+            codeEngine = this[K.codeEngine]?.let { runCatching { CodeEngine.valueOf(it) }.getOrNull() } ?: d.codeEngine,
+            openCodeModel = this[K.openCodeModel],
+            webAccess = this[K.webAccess] ?: d.webAccess,
             theme = this[K.theme]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: d.theme,
             dynamicColor = this[K.dynamicColor] ?: d.dynamicColor,
             wearEnabled = this[K.wearEnabled] ?: d.wearEnabled,
@@ -140,6 +153,9 @@ class Prefs(private val context: Context) {
             set(K.onboarding, s.onboardingDone)
             set(K.codeFolder, s.codeFolder)
             set(K.codeModel, s.codeModelId)
+            set(K.codeEngine, s.codeEngine.name)
+            set(K.openCodeModel, s.openCodeModel)
+            set(K.webAccess, s.webAccess)
             set(K.theme, s.theme.name)
             set(K.dynamicColor, s.dynamicColor)
             set(K.wearEnabled, s.wearEnabled)

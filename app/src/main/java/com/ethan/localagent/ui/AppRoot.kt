@@ -1,33 +1,44 @@
 package com.ethan.localagent.ui
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxWidth
+import com.ethan.localagent.ui.components.GroupCard
+import com.ethan.localagent.ui.components.LinkRow
+import com.ethan.localagent.ui.components.SectionTitle
+import com.ethan.localagent.ui.components.SwitchRow
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Chat
-import androidx.compose.material.icons.rounded.Inventory2
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Watch
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Chat
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Watch
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -69,6 +80,8 @@ private val TABS = listOf(
     Tab("models", "Models", Icons.Outlined.Inventory2, Icons.Rounded.Inventory2),
 )
 
+private val MAIN = setOf("chat", "code", "models")
+
 @Composable
 fun AppRoot(settings: Settings, pendingRoute: String?, onRouteConsumed: () -> Unit) {
     val ctx = LocalContext.current
@@ -84,22 +97,29 @@ fun AppRoot(settings: Settings, pendingRoute: String?, onRouteConsumed: () -> Un
 
     Scaffold(
         bottomBar = {
-            if (route in setOf("chat", "code", "models")) {
+            AnimatedVisibility(route in MAIN, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                 NavigationBar {
                     TABS.forEach { t ->
                         val selected = route == t.route
                         NavigationBarItem(
                             selected = selected,
                             onClick = { if (t.route == "voice") nav.navigate("voice") else nav.navigateTab(t.route) },
-                            icon = { Icon(if (selected) t.selectedIcon else t.icon, null) },
-                            label = { Text(t.label) },
+                            icon = { Icon(if (selected) t.selectedIcon else t.icon, null, Modifier.size(28.dp)) },
+                            label = { Text(t.label, style = MaterialTheme.typography.labelMedium) },
                         )
                     }
                 }
             }
         },
     ) { pad ->
-        NavHost(nav, startDestination = start, modifier = Modifier.padding(bottom = pad.calculateBottomPadding())) {
+        // Tabs fade into each other; screens you open slide in from the side and back out again.
+        NavHost(
+            nav, startDestination = start, modifier = Modifier.padding(bottom = pad.calculateBottomPadding()),
+            enterTransition = { if (targetState.destination.route in MAIN) fadeIn(tween(220, 60)) + scaleIn(tween(260, 60), .96f) else slideIntoContainer(SlideDirection.Start, tween(320)) { it / 3 } + fadeIn(tween(220)) },
+            exitTransition = { if (targetState.destination.route in MAIN) fadeOut(tween(90)) else slideOutOfContainer(SlideDirection.Start, tween(320)) { it / 6 } + fadeOut(tween(220)) },
+            popEnterTransition = { if (initialState.destination.route in MAIN) fadeIn(tween(220, 60)) else slideIntoContainer(SlideDirection.End, tween(320)) { it / 6 } + fadeIn(tween(220)) },
+            popExitTransition = { if (initialState.destination.route in MAIN) fadeOut(tween(90)) else slideOutOfContainer(SlideDirection.End, tween(320)) { it / 3 } + fadeOut(tween(200)) },
+        ) {
             composable("welcome") {
                 WelcomeScreen(onGetModel = { nav.navigate("models") { popUpTo("welcome") { inclusive = true } } }, onSkip = { nav.navigateTab("chat") })
             }
@@ -148,32 +168,25 @@ private fun SettingsScreen(settings: Settings, onBack: () -> Unit, onOpenWearabl
     Scaffold(topBar = {
         TopAppBar(title = { Text("Settings") }, navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") } })
     }) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState())) {
-            Text("Look", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 16.dp, top = 16.dp))
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                ThemeMode.entries.forEach { m ->
-                    FilterChip(selected = settings.theme == m, onClick = { update { it.copy(theme = m) } },
-                        label = { Text(m.name.lowercase().replaceFirstChar { c -> c.uppercase() }) }, modifier = Modifier.padding(end = 8.dp))
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            SectionTitle("Look")
+            GroupCard {
+                Row(Modifier.padding(horizontal = 18.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ThemeMode.entries.forEach { m ->
+                        FilterChip(selected = settings.theme == m, onClick = { update { it.copy(theme = m) } },
+                            label = { Text(m.name.lowercase().replaceFirstChar { c -> c.uppercase() }, Modifier.padding(vertical = 8.dp)) })
+                    }
                 }
+                SwitchRow("Colours from wallpaper", null, settings.dynamicColor) { v -> update { it.copy(dynamicColor = v) } }
             }
-            ListItem(
-                headlineContent = { Text("Colours from wallpaper") },
-                trailingContent = { Switch(settings.dynamicColor, { v -> update { it.copy(dynamicColor = v) } }) },
-                modifier = Modifier.clickable { update { it.copy(dynamicColor = !it.dynamicColor) } },
-            )
-            ListItem(
-                headlineContent = { Text("Wearables") },
-                supportingContent = { Text("Ask from your Wear OS watch") },
-                leadingContent = { Icon(Icons.Rounded.Watch, null) },
-                trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
-                modifier = Modifier.clickable(onClick = onOpenWearables),
-            )
-            Text("Chat", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 16.dp, top = 16.dp))
+            SectionTitle("Watch")
+            GroupCard { LinkRow(Icons.Rounded.Watch, "Wearables", "Ask from your Wear OS watch", onOpenWearables) }
+            SectionTitle("Chat")
             var prompt by remember { mutableStateOf(settings.systemPrompt) }
             OutlinedTextField(
                 prompt, { prompt = it; update { s -> s.copy(systemPrompt = it) } },
-                label = { Text("System prompt") }, minLines = 3,
-                modifier = Modifier.padding(16.dp).fillMaxSize(),
+                label = { Text("System prompt") }, minLines = 3, shape = MaterialTheme.shapes.large,
+                modifier = Modifier.padding(vertical = 8.dp).fillMaxWidth(),
             )
         }
     }

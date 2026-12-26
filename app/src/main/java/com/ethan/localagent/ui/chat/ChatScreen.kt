@@ -8,7 +8,14 @@ import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,29 +24,31 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
@@ -56,7 +65,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -84,7 +92,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -101,12 +109,18 @@ import com.ethan.localagent.data.ModelEntry
 import com.ethan.localagent.data.Role
 import com.ethan.localagent.data.Settings
 import com.ethan.localagent.engine.EngineState
+import com.ethan.localagent.ui.components.ActionButton
 import com.ethan.localagent.ui.components.AttachmentThumb
+import com.ethan.localagent.ui.components.FollowEnd
+import com.ethan.localagent.ui.components.JumpToLatest
 import com.ethan.localagent.ui.components.MarkdownText
+import com.ethan.localagent.ui.components.MessageField
+import com.ethan.localagent.ui.components.RiseIn
+import com.ethan.localagent.ui.components.SuggestionRow
 import com.ethan.localagent.util.Recorder
-import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.launch
 
 @Composable
 fun ChatScreen(
@@ -126,6 +140,7 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     var showSheet by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
+    var draft by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(ui.error) {
         ui.error?.let { snackbar.showSnackbar(it); vm.dismissError() }
@@ -167,14 +182,14 @@ fun ChatScreen(
         Scaffold(
             topBar = {
                 CenterAlignedTopAppBar(
-                    navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Rounded.Menu, "Open chats") } },
+                    navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Rounded.Menu, "Open chats", Modifier.size(28.dp)) } },
                     title = {
                         TextButton(onClick = { showSheet = true }) {
-                            Text(active?.name ?: "No model", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                            Text(active?.name ?: "No model", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                             Icon(Icons.Rounded.ExpandMore, "Choose model", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     },
-                    actions = { IconButton(onClick = vm::newChat) { Icon(Icons.Rounded.EditNote, "New chat") } },
+                    actions = { IconButton(onClick = vm::newChat) { Icon(Icons.Rounded.EditNote, "New chat", Modifier.size(30.dp)) } },
                 )
             },
             snackbarHost = { SnackbarHost(snackbar) },
@@ -186,7 +201,7 @@ fun ChatScreen(
                     if (active == null) {
                         EmptyNoModel(onOpenModels)
                     } else if (ui.chat.messages.isEmpty()) {
-                        EmptyChat(active)
+                        EmptyChat(active, onIdea = { draft = it })
                     } else {
                         Messages(ui.chat.messages, ui.generating, onRegenerate = vm::regenerate)
                     }
@@ -194,6 +209,8 @@ fun ChatScreen(
                 Composer(
                     model = active,
                     state = ui,
+                    text = draft,
+                    onText = { draft = it },
                     onSend = vm::send,
                     onStop = vm::stop,
                     onAttach = vm::attach,
@@ -274,21 +291,21 @@ private fun EmptyNoModel(onOpenModels: () -> Unit) {
 }
 
 @Composable
-private fun EmptyChat(model: ModelEntry) {
-    Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+private fun EmptyChat(model: ModelEntry, onIdea: (String) -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)) {
         Text("What's on your mind?", style = MaterialTheme.typography.headlineMedium)
         val hint = buildList {
             if (model.vision) add("photos")
             if (model.audio) add("audio")
             if (model.video) add("video")
         }
-        if (hint.isNotEmpty()) {
-            Text(
-                "${model.name} can take ${hint.joinToString(", ")} too.",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-        }
+        Text(
+            if (hint.isEmpty()) "Private, on this phone, and it works offline." else "Private, on this phone. You can send ${hint.joinToString(", ")} too.",
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 10.dp),
+        )
+        SuggestionRow(Icons.Rounded.Edit, "Help me write a message") { onIdea("Help me write a message to ") }
+        SuggestionRow(Icons.Rounded.Lightbulb, "Explain something simply") { onIdea("Explain this simply: ") }
+        SuggestionRow(Icons.Rounded.Checklist, "Plan my day") { onIdea("Help me plan my day. I need to ") }
     }
 }
 
@@ -296,13 +313,14 @@ private fun EmptyChat(model: ModelEntry) {
 private fun Messages(messages: List<ChatMessage>, generating: Boolean, onRegenerate: () -> Unit) {
     val list = rememberLazyListState()
     val last = messages.lastOrNull()
-    LaunchedEffect(messages.size, last?.text?.length) {
-        if (messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1, scrollOffset = Int.MAX_VALUE / 2)
-    }
-    LazyColumn(state = list, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.fillMaxSize()) {
-        items(messages, key = { it.id }) { m ->
-            if (m.role == Role.USER) UserBubble(m) else AssistantMessage(m, streaming = generating && m === last, isLast = m === last, onRegenerate = onRegenerate)
+    FollowEnd(list, messages.size, last?.text?.length)
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(state = list, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(22.dp), modifier = Modifier.fillMaxSize()) {
+            items(messages, key = { it.id }) { m ->
+                RiseIn { if (m.role == Role.USER) UserBubble(m) else AssistantMessage(m, streaming = generating && m === last, isLast = m === last, onRegenerate = onRegenerate) }
+            }
         }
+        JumpToLatest(list)
     }
 }
 
@@ -318,10 +336,10 @@ private fun UserBubble(m: ChatMessage) {
             Surface(
                 color = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
-                shape = RoundedCornerShape(20.dp, 20.dp, 4.dp, 20.dp),
-                modifier = Modifier.widthIn(max = 300.dp),
+                shape = RoundedCornerShape(26.dp, 26.dp, 8.dp, 26.dp),
+                modifier = Modifier.padding(start = 48.dp),
             ) {
-                Text(m.text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
+                Text(m.text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp))
             }
         }
     }
@@ -334,7 +352,7 @@ private fun AssistantMessage(m: ChatMessage, streaming: Boolean, isLast: Boolean
     val scope = rememberCoroutineScope()
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (m.text.isEmpty() && streaming) {
-            LoadingIndicator(Modifier.size(40.dp))
+            LoadingIndicator(Modifier.size(48.dp))
         } else if (m.error) {
             Surface(color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer, shape = RoundedCornerShape(16.dp)) {
                 Text(m.text, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
@@ -344,16 +362,16 @@ private fun AssistantMessage(m: ChatMessage, streaming: Boolean, isLast: Boolean
         }
         if (!streaming && m.text.isNotEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("reply", m.text))) } }, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.ContentCopy, "Copy", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                IconButton(onClick = { scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("reply", m.text))) } }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.ContentCopy, "Copy", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (isLast) {
-                    IconButton(onClick = onRegenerate, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Rounded.Refresh, "Regenerate", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    IconButton(onClick = onRegenerate, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Refresh, "Regenerate", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                IconButton(onClick = { ctx.app.speaker.speak(m.text) }, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.VolumeUp, "Read aloud", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                IconButton(onClick = { ctx.app.speaker.speak(m.text) }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.VolumeUp, "Read aloud", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 val stats = listOfNotNull(m.tokensPerSecond?.let { "%.1f tok/s".format(it) }, m.backend).joinToString(" · ")
                 if (stats.isNotEmpty()) Text(stats, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp))
@@ -366,6 +384,8 @@ private fun AssistantMessage(m: ChatMessage, streaming: Boolean, isLast: Boolean
 private fun Composer(
     model: ModelEntry?,
     state: ChatUiState,
+    text: String,
+    onText: (String) -> Unit,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
     onAttach: (android.net.Uri, AttachmentKind) -> Unit,
@@ -374,7 +394,7 @@ private fun Composer(
     onVoice: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    var text by rememberSaveable { mutableStateOf("") }
+    val currentText by androidx.compose.runtime.rememberUpdatedState(text)
     var attachOpen by rememberSaveable { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -389,7 +409,7 @@ private fun Composer(
         if (ok && f != null) onAttach(FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", f), AttachmentKind.IMAGE)
     }
     val dictate = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { text = (text + " " + it).trim() }
+        r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { onText((currentText + " " + it).trim()) }
     }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) { recorder.beginManual(); recording = true }
@@ -463,45 +483,27 @@ private fun Composer(
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(28.dp), modifier = Modifier.weight(1f).heightIn(min = 56.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
-                    IconButton(onClick = { attachOpen = !attachOpen }) {
-                        Icon(if (attachOpen) Icons.Rounded.Close else Icons.Rounded.Add, if (attachOpen) "Close attach menu" else "Attach")
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MessageField(
+                text, onText, if (recording) "Recording… tap the mic to finish" else "Message", Modifier.weight(1f),
+                leading = {
+                    val turn by animateFloatAsState(if (attachOpen) 45f else 0f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "attach")
+                    IconButton(onClick = { attachOpen = !attachOpen }, Modifier.size(52.dp)) { Icon(Icons.Rounded.Add, if (attachOpen) "Close attach menu" else "Attach", Modifier.size(28.dp).rotate(turn)) }
+                },
+                trailing = {
+                    IconButton(onClick = ::toggleMic, Modifier.size(52.dp), colors = if (recording) IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.error) else IconButtonDefaults.iconButtonColors()) {
+                        Icon(if (recording) Icons.Rounded.Stop else Icons.Rounded.Mic, if (recording) "Stop recording" else "Dictate", Modifier.size(26.dp))
                     }
-                    Box(Modifier.weight(1f).padding(vertical = 14.dp)) {
-                        if (text.isEmpty()) {
-                            Text(
-                                if (recording) "Recording… tap the mic to finish" else "Message ${model?.name ?: ""}".trim(),
-                                style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        BasicTextField(
-                            value = text, onValueChange = { text = it },
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            maxLines = 6, modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    IconButton(onClick = ::toggleMic, colors = if (recording) IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.error) else IconButtonDefaults.iconButtonColors()) {
-                        Icon(if (recording) Icons.Rounded.Stop else Icons.Rounded.Mic, if (recording) "Stop recording" else "Dictate")
-                    }
+                },
+            )
+            val mode = when { state.generating -> 0; text.isNotBlank() || state.pending.isNotEmpty() -> 1; else -> 2 }
+            AnimatedContent(mode, transitionSpec = { (scaleIn(initialScale = .7f) + fadeIn()) togetherWith (scaleOut(targetScale = .7f) + fadeOut()) }, label = "send") { m ->
+                when (m) {
+                    0 -> ActionButton(Icons.Rounded.Stop, "Stop", onStop, danger = true)
+                    1 -> ActionButton(Icons.Rounded.ArrowUpward, "Send", { onSend(text); onText(""); attachOpen = false }, enabled = model != null && !state.preparing)
+                    else -> ActionButton(Icons.Rounded.GraphicEq, "Voice mode", onVoice)
                 }
-            }
-            when {
-                state.generating -> FilledIconButton(onClick = onStop, modifier = Modifier.size(56.dp), shape = RoundedCornerShape(16.dp)) {
-                    Icon(Icons.Rounded.Stop, "Stop")
-                }
-                text.isNotBlank() || state.pending.isNotEmpty() -> FilledIconButton(
-                    onClick = { onSend(text); text = ""; attachOpen = false },
-                    modifier = Modifier.size(56.dp), shape = RoundedCornerShape(16.dp), enabled = model != null && !state.preparing,
-                ) { Icon(Icons.AutoMirrored.Rounded.Send, "Send") }
-                else -> FilledIconButton(
-                    onClick = onVoice, modifier = Modifier.size(56.dp), shape = RoundedCornerShape(16.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer),
-                ) { Icon(Icons.Rounded.GraphicEq, "Voice mode") }
             }
         }
     }
 }
-

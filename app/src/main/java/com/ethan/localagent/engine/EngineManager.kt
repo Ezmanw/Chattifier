@@ -28,6 +28,24 @@ sealed interface EngineState {
     data class Failed(val model: ModelEntry?, val message: String) : EngineState
 }
 
+/** The part of the engine a conversation needs: take the one live session, and tell if it's still yours. */
+interface SessionSource {
+    /** Context size of the loaded model, in tokens. */
+    val contextTokens: Int
+    suspend fun sessionFor(
+        owner: Any,
+        systemPrompt: String,
+        history: List<ChatMessage>,
+        tools: List<ToolSpec> = emptyList(),
+        forceNew: Boolean = false,
+        modelId: String? = null,
+        minContext: Int = 0,
+    ): Session
+    fun owns(owner: Any): Boolean
+    suspend fun resetSession(owner: Any)
+    fun cancel()
+}
+
 /**
  * Owns the single loaded model, whichever runtime it needs (LiteRT-LM, llama.cpp, or the
  * speech-to-speech runner). Chat, voice mode and the coding agent share it and take turns
@@ -39,13 +57,17 @@ class EngineManager(
     private val models: ModelRepository,
     private val http: OkHttpClient,
     @Suppress("unused") private val scope: CoroutineScope,
-) {
+) : SessionSource {
     private val _state = MutableStateFlow<EngineState>(EngineState.Idle)
     val state: StateFlow<EngineState> = _state.asStateFlow()
 
     private val mutex = Mutex()
     private var loadedModel: LoadedModel? = null
-    private var loadedKey: Triple<String, ComputeBackend, Int>? = null
+    private var loadedKey: Pair<String, ComputeBackend>? = null
+    /** Context asked for, and what the model actually got if that much didn't fit in memory. */
+    private var askedContext = 0
+    override var contextTokens = 0
+        private set
     private var session: Session? = null
     private var sessionOwner: Any? = null
 
@@ -58,28 +80,32 @@ class EngineManager(
 
     suspend fun ensureLoaded(model: ModelEntry? = null): EngineState.Ready = mutex.withLock { ensureLoadedLocked(model) }
 
-    private suspend fun ensureLoadedLocked(modelArg: ModelEntry?): EngineState.Ready {
+    private suspend fun ensureLoadedLocked(modelArg: ModelEntry?, minContext: Int = 0): EngineState.Ready {
         val settings = prefs.current()
         val model = modelArg ?: models.byId(settings.activeModelId) ?: models.models.value.firstOrNull()
             ?: throw IllegalStateException("No model installed yet. Get one from the Models tab.")
         val wanted = settings.backend
-        val key = Triple(model.id, wanted, settings.contextTokens)
+        // NPU builds are compiled for one context size, so there's no point asking them for more.
+        val context0 = if (model.npuOnly) settings.contextTokens else maxOf(settings.contextTokens, minContext)
+        val key = model.id to wanted
         val st = state.value
-        if (loadedModel != null && loadedKey == key && st is EngineState.Ready) return st
+        if (loadedModel != null && loadedKey == key && askedContext >= context0 && st is EngineState.Ready) return st
 
         closeLocked()
         val errors = mutableListOf<String>()
-        for (backend in fallbackChain(model, wanted)) {
+        for ((backend, tokens) in fallbackChain(model, wanted).flatMap { b -> listOf(context0, settings.contextTokens).distinct().map { b to it } }) {
             _state.value = EngineState.Loading(model, backend)
             try {
                 loadedModel = withContext(Dispatchers.IO) {
                     when (model.kind) {
-                        EngineKind.LITERT -> LiteRtModel.load(context, model, backend, settings.contextTokens)
-                        EngineKind.GGUF -> GgufModel.load(context, http, model, backend, settings.contextTokens)
+                        EngineKind.LITERT -> LiteRtModel.load(context, model, backend, tokens)
+                        EngineKind.GGUF -> GgufModel.load(context, http, model, backend, tokens)
                         EngineKind.SPEECH -> SpeechModel.load(context, http, model)
                     }
                 }
                 loadedKey = key
+                askedContext = context0
+                contextTokens = tokens
                 val note = when {
                     backend == wanted || model.npuOnly -> null
                     model.kind == EngineKind.LITERT -> "${wanted.label} isn't available for this model, so it's running on ${backend.label}"
@@ -107,15 +133,16 @@ class EngineManager(
      * A live session for [owner]. If someone else held the slot (or [forceNew]), a fresh one is
      * opened and seeded with [history] so the owner picks up where it left off.
      */
-    suspend fun sessionFor(
+    override suspend fun sessionFor(
         owner: Any,
         systemPrompt: String,
         history: List<ChatMessage>,
-        tools: List<ToolSpec> = emptyList(),
-        forceNew: Boolean = false,
-        modelId: String? = null,
+        tools: List<ToolSpec>,
+        forceNew: Boolean,
+        modelId: String?,
+        minContext: Int,
     ): Session = mutex.withLock {
-        val ready = ensureLoadedLocked(modelId?.let { models.byId(it) })
+        val ready = ensureLoadedLocked(modelId?.let { models.byId(it) }, minContext)
         val existing = session
         if (!forceNew && existing != null && sessionOwner === owner && existing.alive) return@withLock existing
         existing?.runCatching { close() }
@@ -128,9 +155,9 @@ class EngineManager(
         s
     }
 
-    fun owns(owner: Any): Boolean = sessionOwner === owner && session?.alive == true
+    override fun owns(owner: Any): Boolean = sessionOwner === owner && session?.alive == true
 
-    suspend fun resetSession(owner: Any) = mutex.withLock {
+    override suspend fun resetSession(owner: Any) = mutex.withLock {
         if (sessionOwner === owner) {
             session?.runCatching { close() }
             session = null
@@ -138,7 +165,7 @@ class EngineManager(
         }
     }
 
-    fun cancel() { session?.cancel() }
+    override fun cancel() { session?.cancel() }
 
     fun stats(): Pair<Float?, ComputeBackend?> = session?.tokensPerSecond() to (state.value as? EngineState.Ready)?.backend
 

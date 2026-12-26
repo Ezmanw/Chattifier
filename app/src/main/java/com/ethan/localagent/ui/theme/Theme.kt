@@ -1,5 +1,12 @@
 package com.ethan.localagent.ui.theme
 
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
@@ -47,6 +54,30 @@ private val Dark = darkColorScheme(
     outline = Color(0xFF899390), outlineVariant = Color(0xFF3F4946),
 )
 
+/** A step larger than the Material defaults: this is read at arm's length, often while something else is going on. */
+private val Type = Typography().run {
+    fun TextStyle.at(size: Int, line: Int, weight: FontWeight? = null) = copy(fontSize = size.sp, lineHeight = line.sp, letterSpacing = 0.sp, fontWeight = weight ?: fontWeight)
+    copy(
+        headlineLarge = headlineLarge.at(36, 44, FontWeight.SemiBold),
+        headlineMedium = headlineMedium.at(32, 40, FontWeight.SemiBold),
+        headlineSmall = headlineSmall.at(27, 34, FontWeight.SemiBold),
+        titleLarge = titleLarge.at(24, 30, FontWeight.SemiBold),
+        titleMedium = titleMedium.at(18, 25, FontWeight.SemiBold),
+        titleSmall = titleSmall.at(16, 22, FontWeight.SemiBold),
+        bodyLarge = bodyLarge.at(17, 26),
+        bodyMedium = bodyMedium.at(16, 23),
+        bodySmall = bodySmall.at(14, 20),
+        labelLarge = labelLarge.at(16, 22, FontWeight.Medium),
+        labelMedium = labelMedium.at(14, 18, FontWeight.Medium),
+        labelSmall = labelSmall.at(13, 17, FontWeight.Medium),
+    )
+}
+
+private val Rounded = Shapes(
+    extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp), medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(32.dp),
+)
+
 @Composable
 fun LocalAgentTheme(mode: ThemeMode = ThemeMode.SYSTEM, dynamic: Boolean = true, content: @Composable () -> Unit) {
     val dark = when (mode) {
@@ -61,5 +92,5 @@ fun LocalAgentTheme(mode: ThemeMode = ThemeMode.SYSTEM, dynamic: Boolean = true,
         dark -> Dark
         else -> Light
     }
-    MaterialExpressiveTheme(colorScheme = scheme, motionScheme = MotionScheme.expressive(), content = content)
+    MaterialExpressiveTheme(colorScheme = scheme, motionScheme = MotionScheme.expressive(), typography = Type, shapes = Rounded, content = content)
 }

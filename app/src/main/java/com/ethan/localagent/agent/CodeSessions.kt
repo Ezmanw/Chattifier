@@ -24,6 +24,9 @@ data class CodeSession(
     val updatedAt: Long = System.currentTimeMillis(),
     val messages: List<ChatMessage> = emptyList(),
     val events: List<AgentEvent> = emptyList(),
+    val plan: List<PlanStep> = emptyList(),
+    /** The matching conversation inside OpenCode, if this session has used it. */
+    val openCodeSession: String? = null,
 )
 
 data class CodeSessionSummary(val id: String, val title: String, val updatedAt: Long)
