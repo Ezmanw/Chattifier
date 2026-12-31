@@ -28,6 +28,8 @@ enum class EngineKind {
     GGUF,
     /** Speech-to-speech bundle (LFM2.5-Audio): hears and talks back in its own voice. */
     SPEECH,
+    /** Speech-to-speech through llama.cpp's realtime server (LFM3-Audio): NPU or CPU. */
+    REALTIME,
 }
 
 @Serializable
@@ -67,17 +69,20 @@ data class ModelEntry(
 
     fun supports(backend: ComputeBackend): Boolean = when {
         kind == EngineKind.SPEECH -> backend == ComputeBackend.CPU
+        kind == EngineKind.REALTIME -> backend == ComputeBackend.CPU || backend == ComputeBackend.NPU && com.ethan.localagent.engine.Hexagon.arch() != null
         kind == EngineKind.GGUF -> backend != ComputeBackend.NPU
         backend == ComputeBackend.NPU -> npuSoc != null && npuSoc.equals(Build.SOC_MODEL, ignoreCase = true)
         else -> !npuOnly && backend in backends
     }
 
-    val speaksForItself: Boolean get() = kind == EngineKind.SPEECH
+    val speaksForItself: Boolean get() = kind == EngineKind.SPEECH || kind == EngineKind.REALTIME
 
     /** What to actually run on when the user prefers [wanted]. */
     fun effectiveBackend(wanted: ComputeBackend): ComputeBackend = when {
         npuOnly -> ComputeBackend.NPU
         supports(wanted) -> wanted
+        // It has no GPU mode, so "GPU" means "the fast one".
+        kind == EngineKind.REALTIME && supports(ComputeBackend.NPU) -> ComputeBackend.NPU
         supports(ComputeBackend.GPU) -> ComputeBackend.GPU
         else -> ComputeBackend.CPU
     }

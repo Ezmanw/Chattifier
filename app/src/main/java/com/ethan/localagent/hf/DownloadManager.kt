@@ -138,11 +138,11 @@ class DownloadManager(
                     projectorPath = files[FileRole.PROJECTOR]?.absolutePath,
                 )
             }
-            EngineKind.SPEECH -> ModelEntry(
+            EngineKind.SPEECH, EngineKind.REALTIME -> ModelEntry(
                 id = "${task.repo}/${main.name}", name = task.title, repo = task.repo, fileName = main.name, path = main.absolutePath,
-                sizeBytes = files.values.sumOf { it.length() }, kind = EngineKind.SPEECH,
+                sizeBytes = files.values.sumOf { it.length() }, kind = kind,
                 text = true, audio = true,
-                backends = listOf(com.ethan.localagent.data.ComputeBackend.CPU),
+                backends = listOf(com.ethan.localagent.data.ComputeBackend.CPU) + if (kind == EngineKind.REALTIME) listOf(com.ethan.localagent.data.ComputeBackend.NPU) else emptyList(),
                 projectorPath = files[FileRole.PROJECTOR]?.absolutePath,
                 vocoderPath = files[FileRole.VOCODER]?.absolutePath,
                 speakerPath = files[FileRole.SPEAKER]?.absolutePath,

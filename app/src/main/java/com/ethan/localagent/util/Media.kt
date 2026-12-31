@@ -159,6 +159,9 @@ object Media {
         return out.toShortArray()
     }
 
+    /** The samples of a WAV this app wrote. */
+    fun wavPcm(file: File): ByteArray = file.readBytes().let { if (it.size > 44) it.copyOfRange(44, it.size) else ByteArray(0) }
+
     fun writeWav(file: File, pcm16: ByteArray, sampleRate: Int = SAMPLE_RATE) {
         file.parentFile?.mkdirs()
         RandomAccessFile(file, "rw").use { raf ->

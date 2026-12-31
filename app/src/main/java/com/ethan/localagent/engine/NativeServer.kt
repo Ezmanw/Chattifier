@@ -46,6 +46,7 @@ class NativeServer(
     private val executable: String,
     private val args: List<String>,
     private val label: String,
+    private val env: Map<String, String> = emptyMap(),
 ) : AutoCloseable {
     val port: Int = ServerSocket(0).use { it.localPort }
     val baseUrl = "http://127.0.0.1:$port"
@@ -66,6 +67,7 @@ class NativeServer(
                 environment()["LD_LIBRARY_PATH"] = "$libDir:/system/lib64:/vendor/lib64"
                 environment()["HOME"] = context.filesDir.absolutePath
                 environment()["TMPDIR"] = context.cacheDir.absolutePath
+                environment().putAll(env)
             }
             .start()
         process = p

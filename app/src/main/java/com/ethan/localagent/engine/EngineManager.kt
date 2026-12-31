@@ -69,6 +69,7 @@ class EngineManager(
     private var askedContext = 0
     override var contextTokens = 0
         private set
+    private val npuCrashed = mutableSetOf<String>()
     private var session: Session? = null
     private var sessionOwner: Any? = null
 
@@ -90,7 +91,10 @@ class EngineManager(
         val context0 = if (model.npuOnly) chosen else maxOf(settings.contextTokens, minContext)
         val key = model.id to wanted
         val st = state.value
-        if (loadedModel != null && loadedKey == key && askedContext >= context0 && st is EngineState.Ready) return st
+        val dead = loadedModel?.alive == false
+        // A crash on the NPU would only happen again, so give this model the CPU until the app restarts.
+        if (dead && model.kind == EngineKind.REALTIME && (st as? EngineState.Ready)?.backend == ComputeBackend.NPU) npuCrashed += model.id
+        if (!dead && loadedModel != null && loadedKey == key && askedContext >= context0 && st is EngineState.Ready) return st
 
         val switching = loadedModel != null
         closeLocked()
@@ -104,6 +108,7 @@ class EngineManager(
                     when (model.kind) {
                         EngineKind.LITERT -> LiteRtModel.load(context, model, backend, tokens)
                         EngineKind.GGUF -> GgufModel.load(context, http, model, backend, tokens)
+                        EngineKind.REALTIME -> RealtimeModel.load(context, http, model, backend, tokens)
                         EngineKind.SPEECH -> SpeechModel.load(context, http, model)
                     }
                 }
@@ -112,13 +117,15 @@ class EngineManager(
                 contextTokens = tokens
                 val note = when {
                     backend == wanted || model.npuOnly -> null
+                    model.id in npuCrashed -> "The NPU stopped working with this model, so it's running on the CPU"
+                    errors.isNotEmpty() && model.kind == EngineKind.REALTIME -> "Running on the CPU. The NPU said: ${errors.first().take(160)}"
                     model.kind == EngineKind.LITERT -> "${wanted.label} isn't available for this model, so it's running on ${backend.label}"
                     else -> "This model runs on ${backend.label}"
                 }
                 return EngineState.Ready(model, backend, note).also { _state.value = it }
             } catch (t: Throwable) {
                 Log.w(TAG, "Loading ${model.name} on $backend failed", t)
-                errors += "${backend.label}: " + if (model.kind == EngineKind.LITERT) LoadErrors.explain(t, model) else t.message?.lineSequence()?.lastOrNull { it.isNotBlank() } ?: "$t"
+                errors += "${backend.label}: " + if (model.kind == EngineKind.LITERT) LoadErrors.explain(t, model) else t.message?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(if (model.kind == EngineKind.REALTIME) 4 else 1)?.joinToString("\n") ?: "$t"
             }
         }
         val msg = "Couldn't load ${model.name}.\n" + errors.joinToString("\n")
@@ -129,7 +136,7 @@ class EngineManager(
     private fun fallbackChain(model: ModelEntry, wanted: ComputeBackend): List<ComputeBackend> {
         if (model.npuOnly) return listOf(ComputeBackend.NPU)
         val first = model.effectiveBackend(wanted)
-        return listOf(first, ComputeBackend.GPU, ComputeBackend.CPU).distinct().filter { model.supports(it) }
+        return listOf(first, ComputeBackend.GPU, ComputeBackend.CPU).distinct().filter { model.supports(it) && !(it == ComputeBackend.NPU && model.id in npuCrashed) }
             .ifEmpty { listOf(ComputeBackend.CPU) }
     }
 

@@ -1,6 +1,7 @@
 package com.ethan.localagent.hf
 
 import com.ethan.localagent.data.Prefs
+import com.ethan.localagent.engine.Hexagon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -130,6 +131,8 @@ class HuggingFace(private val http: OkHttpClient, private val prefs: Prefs) {
     }
 
     companion object {
+        private const val LFM3_AUDIO = "16545e15b5d3a32fb419bc7a35a5874eff7ff830"
+
         fun resolveUrl(repo: String, path: String, revision: String = "main") = "https://huggingface.co/$repo/resolve/$revision/$path?download=true"
 
         fun suggestions(soc: String): List<Suggestion> = buildList {
@@ -168,6 +171,15 @@ class HuggingFace(private val http: OkHttpClient, private val prefs: Prefs) {
                 Suggestion(
                     "litert-community/Qwen3-4B", "qwen3_4b_mixed_int4.litertlm",
                     "Qwen3 4B", "Good at tool use. Best pick for Code mode.", 2_600_000_000,
+                ),
+            )
+            add(
+                Suggestion(
+                    "LiquidAI/LFM3-Audio-2B-GGUF", "LFM3-Audio-2B-Q4_0.gguf",
+                    "LFM3 Audio · speech to speech", "New. Hears you and talks back in its own voice" + if (Hexagon.arch(soc) != null) ", using your phone's NPU. Experimental." else ". Experimental.",
+                    1_049_613_856 + 303_811_840,
+                    extras = listOf(BundleFile("mmproj-LFM3-Audio-2B-Q8_0.gguf", 303_811_840, FileRole.PROJECTOR, LFM3_AUDIO)),
+                    kind = com.ethan.localagent.data.EngineKind.REALTIME, revision = LFM3_AUDIO,
                 ),
             )
             add(

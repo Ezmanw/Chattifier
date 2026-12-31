@@ -18,6 +18,7 @@ class GgufModel private constructor(
     override fun open(systemPrompt: String, history: List<ChatMessage>, tools: List<ToolSpec>, temperature: Float): Session =
         OpenAiSession(context, http, server, systemPrompt, history, tools, temperature, acceptsImages = model.vision, acceptsAudio = model.audio)
 
+    override val alive: Boolean get() = server.alive
     override fun close() = server.close()
 
     companion object {
@@ -66,6 +67,7 @@ class SpeechModel private constructor(
             incremental = true,
         )
 
+    override val alive: Boolean get() = server.alive
     override fun close() = server.close()
 
     companion object {

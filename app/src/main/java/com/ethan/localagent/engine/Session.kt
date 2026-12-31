@@ -36,5 +36,7 @@ interface Session : AutoCloseable {
 
 /** A loaded model that can open sessions. */
 interface LoadedModel : AutoCloseable {
+    /** False once the program behind it has crashed or been killed. */
+    val alive: Boolean get() = true
     fun open(systemPrompt: String, history: List<com.ethan.localagent.data.ChatMessage>, tools: List<ToolSpec>, temperature: Float): Session
 }
