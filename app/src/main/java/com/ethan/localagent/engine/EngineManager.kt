@@ -116,7 +116,7 @@ class EngineManager(
                     when (model.kind) {
                         EngineKind.LITERT -> LiteRtModel.load(context, model, backend, tokens)
                         EngineKind.GGUF -> GgufModel.load(context, http, model, backend, tokens)
-                        EngineKind.REALTIME -> RealtimeModel.load(context, http, model, backend, tokens)
+                        EngineKind.REALTIME -> RealtimeModel.load(context, http, model, backend, tokens) { prefs.current().modelVoice }
                         EngineKind.SPEECH -> SpeechModel.load(context, http, model)
                     }
                 }

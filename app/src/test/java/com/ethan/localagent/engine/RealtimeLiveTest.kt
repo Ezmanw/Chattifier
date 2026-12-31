@@ -27,7 +27,7 @@ class RealtimeLiveTest {
     @Test fun `it hears, answers out loud, remembers, and can be interrupted`() {
         val url = System.getenv("RT_URL"); val dir = System.getenv("RT_DIR")
         assumeTrue(url != null && dir != null)
-        val s = RealtimeSession(OkHttpClient(), url!!, { true }, { "" }, "You are talking out loud with the user. Reply in one or two short sentences.")
+        val s = RealtimeSession(OkHttpClient(), url!!, { true }, { "" }, "You are talking out loud with the user. Reply in one or two short sentences.", { "male" })
         fun ask(n: Int) = Turn.User("", listOf(Attachment(AttachmentKind.AUDIO, "$dir/q${n}_16.wav", "speech")))
         runBlocking {
             withTimeout(200_000) {

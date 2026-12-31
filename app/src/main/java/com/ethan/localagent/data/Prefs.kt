@@ -38,6 +38,8 @@ data class Settings(
     val hfToken: String = "",
     val voiceName: String? = null,
     val speechRate: Float = 1.0f,
+    /** Which of its own voices a speech-to-speech model uses: "female" or "male". */
+    val modelVoice: String = "female",
     val talkOver: Boolean = true,
     val permissionMode: PermissionMode = PermissionMode.ASK,
     val allowedCommands: Set<String> = setOf("git", "ls", "cat", "rg", "grep", "find"),
@@ -77,6 +79,7 @@ class Prefs(private val context: Context) {
         val hfToken = stringPreferencesKey("hf_token")
         val voice = stringPreferencesKey("voice")
         val speechRate = floatPreferencesKey("speech_rate")
+        val modelVoice = stringPreferencesKey("model_voice")
         val talkOver = booleanPreferencesKey("talk_over")
         val permissionMode = stringPreferencesKey("permission_mode")
         val allowed = stringSetPreferencesKey("allowed_commands")
@@ -117,6 +120,7 @@ class Prefs(private val context: Context) {
             hfToken = this[K.hfToken] ?: "",
             voiceName = this[K.voice],
             speechRate = this[K.speechRate] ?: d.speechRate,
+            modelVoice = this[K.modelVoice] ?: d.modelVoice,
             talkOver = this[K.talkOver] ?: d.talkOver,
             permissionMode = this[K.permissionMode]?.let { runCatching { PermissionMode.valueOf(it) }.getOrNull() }
                 ?: d.permissionMode,
@@ -153,6 +157,7 @@ class Prefs(private val context: Context) {
             set(K.hfToken, s.hfToken)
             set(K.voice, s.voiceName)
             set(K.speechRate, s.speechRate)
+            set(K.modelVoice, s.modelVoice)
             set(K.talkOver, s.talkOver)
             set(K.permissionMode, s.permissionMode.name)
             set(K.allowed, s.allowedCommands)

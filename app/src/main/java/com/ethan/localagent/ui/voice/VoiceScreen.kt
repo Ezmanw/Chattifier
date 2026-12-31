@@ -117,7 +117,16 @@ fun VoiceScreen(onBack: () -> Unit, vm: VoiceViewModel = viewModel()) {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.Tune, "Voice settings") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(16.dp)) {
                             Text("VOICE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                            if (ui.ownVoice) {
+                            if (ui.twoVoices) {
+                                listOf("female" to "Female", "male" to "Male").forEach { (id, label) ->
+                                    DropdownMenuItem(
+                                        text = { Column { Text(label); if (settings?.modelVoice != id) Text("Starts a new conversation", style = MaterialTheme.typography.labelSmall) } },
+                                        leadingIcon = { if (settings?.modelVoice == id) Icon(Icons.Rounded.Check, "Selected") else Box(Modifier.size(24.dp)) },
+                                        onClick = { menu = false; if (settings?.modelVoice != id) vm.setModelVoice(id) },
+                                    )
+                                }
+                                HorizontalDivider()
+                            } else if (ui.ownVoice) {
                                 DropdownMenuItem(text = { Text("This model speaks in its own voice — no voice to pick") }, onClick = {}, enabled = false)
                             }
                             if (!ui.ownVoice) when (val p = pack) {

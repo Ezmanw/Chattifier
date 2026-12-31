@@ -48,11 +48,11 @@ object Hexagon {
  * than ordinary GGUF models use. On a supported Snapdragon the language model, by far the biggest
  * part, runs on the NPU while the audio encoder and the voice stay on the CPU.
  */
-class RealtimeModel private constructor(private val http: OkHttpClient, private val server: NativeServer) : LoadedModel {
+class RealtimeModel private constructor(private val http: OkHttpClient, private val server: NativeServer, private val voice: suspend () -> String) : LoadedModel {
     override val alive: Boolean get() = server.alive
 
     override fun open(systemPrompt: String, history: List<ChatMessage>, tools: List<ToolSpec>, temperature: Float): Session =
-        RealtimeSession(http, server.baseUrl, { server.alive }, { server.tail(4) }, systemPrompt)
+        RealtimeSession(http, server.baseUrl, { server.alive }, { server.tail(4) }, systemPrompt, voice)
 
     override fun close() = server.close()
 
@@ -69,12 +69,12 @@ class RealtimeModel private constructor(private val http: OkHttpClient, private 
             else { add("--device"); add("none"); add("-ngl"); add("0") }
         }
 
-        suspend fun load(context: Context, http: OkHttpClient, model: ModelEntry, backend: ComputeBackend, contextTokens: Int): RealtimeModel {
+        suspend fun load(context: Context, http: OkHttpClient, model: ModelEntry, backend: ComputeBackend, contextTokens: Int, voice: suspend () -> String): RealtimeModel {
             val args = args(model.path, model.projectorPath ?: error("Missing the audio file that comes with this model"), backend, contextTokens, Runtime.getRuntime().availableProcessors())
             val env = if (backend == ComputeBackend.NPU) mapOf("ADSP_LIBRARY_PATH" to context.applicationInfo.nativeLibraryDir) else emptyMap()
             val server = NativeServer(context, "libllama_rt_server.so", args, model.name, env)
             try { server.start(http) } catch (e: Exception) { server.close(); throw e }
-            return RealtimeModel(http, server)
+            return RealtimeModel(http, server, voice)
         }
     }
 }
@@ -86,6 +86,8 @@ class RealtimeSession(
     private val serverAlive: () -> Boolean,
     private val serverLog: () -> String,
     private val instructions: String,
+    /** Asked once, when the conversation starts: the server can't change voice after that. */
+    private val voice: suspend () -> String = { "" },
 ) : Session {
     private val client = http.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
     private val events = Channel<JsonObject>(Channel.UNLIMITED)
@@ -141,11 +143,14 @@ class RealtimeSession(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { finish(t.message ?: "The voice model stopped") }
         })
         awaitEvent("session.created")
+        val chosen = voice()
         post("session.update") {
             putJsonObject("session") {
-                if (instructions.isNotBlank()) put("instructions", instructions)
+                put("instructions", "$VOICE_CHAT $instructions".trim())
                 putJsonArray("output_modalities") { add("text"); add("audio") }
-                putJsonObject("audio") { putJsonObject("input") { putJsonObject("format") { put("type", "audio/pcm"); put("rate", Media.SAMPLE_RATE) } } }
+                putJsonObject("audio") { putJsonObject("input") { putJsonObject("format") { put("type", "audio/pcm"); put("rate", Media.SAMPLE_RATE) } }
+                    if (chosen.isNotEmpty()) putJsonObject("output") { put("voice", chosen) }
+                }
             }
         }
         val session = awaitEvent("session.updated")["session"] as? JsonObject
@@ -176,6 +181,8 @@ class RealtimeSession(
     private fun JsonObject.text(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
     companion object {
+        /** The instruction LFM3 was trained with. Without it, it sometimes just repeats what you said. */
+        private const val VOICE_CHAT = "Respond with interleaved text and audio."
         private const val CHUNK = 32_000 // one second
 
         internal fun pcm16(b: ByteArray) = FloatArray(b.size / 2) { i -> ((b[i * 2].toInt() and 0xff) or (b[i * 2 + 1].toInt() shl 8)) / 32768f }

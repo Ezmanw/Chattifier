@@ -39,6 +39,8 @@ data class VoiceUi(
     val usesAudioModel: Boolean = false,
     /** The model answers in its own voice (speech-to-speech) instead of through TTS. */
     val ownVoice: Boolean = false,
+    /** That model has a female and a male voice to choose from. */
+    val twoVoices: Boolean = false,
 )
 
 /**
@@ -96,7 +98,7 @@ class VoiceViewModel(app: Application) : AndroidViewModel(app) {
             val model = runCatching { c.engine.ensureLoaded() }.getOrElse {
                 _ui.update { u -> u.copy(error = it.message) }; return@launch
             }.model
-            _ui.update { it.copy(usesAudioModel = model.audio, ownVoice = model.speaksForItself, error = null) }
+            _ui.update { it.copy(usesAudioModel = model.audio, ownVoice = model.speaksForItself, twoVoices = model.kind == com.ethan.localagent.data.EngineKind.REALTIME, error = null) }
             listen()
         }
     }
@@ -118,6 +120,15 @@ class VoiceViewModel(app: Application) : AndroidViewModel(app) {
     fun setVoice(id: String) = viewModelScope.launch {
         c.prefs.update { it.copy(voiceName = id) }
         val s = c.prefs.current(); c.speaker.setVoice(id, s.speechRate); c.speaker.speak("Hi, this is how I sound.")
+    }
+
+    /** The model fixes its voice when a conversation starts, so changing it starts a new one. */
+    fun setModelVoice(voice: String) = viewModelScope.launch {
+        c.prefs.update { it.copy(modelVoice = voice) }
+        job?.cancel(); c.engine.cancel(); player.stop()
+        c.engine.resetSession(this@VoiceViewModel)
+        _ui.update { it.copy(transcript = emptyList(), reply = "") }
+        if (_ui.value.phase != VoicePhase.Idle) listen()
     }
 
     fun setRate(r: Float) = viewModelScope.launch {
