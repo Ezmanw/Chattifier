@@ -68,8 +68,10 @@ data class Suggestion(
     /** Extra files that come with it (encoders, vocoder…), with their role. */
     val extras: List<BundleFile> = emptyList(),
     val kind: com.ethan.localagent.data.EngineKind? = null,
+    /** A commit, for files whose owner might replace or remove them. */
+    val revision: String = "main",
 ) {
-    fun task() = DownloadTask(repo, listOf(BundleFile(file, approxBytes - extras.sumOf { it.size })) + extras, title, kind)
+    fun task() = DownloadTask(repo, listOf(BundleFile(file, approxBytes - extras.sumOf { it.size }, revision = revision)) + extras, title, kind)
 }
 
 class HuggingFace(private val http: OkHttpClient, private val prefs: Prefs) {
@@ -128,15 +130,25 @@ class HuggingFace(private val http: OkHttpClient, private val prefs: Prefs) {
     }
 
     companion object {
-        fun resolveUrl(repo: String, path: String) = "https://huggingface.co/$repo/resolve/main/$path?download=true"
+        fun resolveUrl(repo: String, path: String, revision: String = "main") = "https://huggingface.co/$repo/resolve/$revision/$path?download=true"
 
         fun suggestions(soc: String): List<Suggestion> = buildList {
             if (soc.equals("SM8750", true)) {
+                // Google removed its own SM8750 build in October 2026. The 4K version of this one was
+                // tested on a Galaxy S25 with the LiteRT-LM and Qualcomm runtime versions we ship; the
+                // 4k-16k version was only reported working on a Fold6, so the 4K one is offered too.
                 add(
                     Suggestion(
-                        "litert-community/gemma-4-E2B-it-litert-lm", "gemma-4-E2B-it_qualcomm_sm8750.litertlm",
-                        "Gemma 4 E2B · NPU", "Built for your Snapdragon 8 Elite's NPU. Fastest, lowest battery.",
-                        3_020_000_000, npuSoc = "SM8750",
+                        "Fertroll10/gemma-4-E2B-it-litert-lm-npu", "gemma-4-E2B-it-v3_Qualcomm_SM8750_4k-16k.litertlm",
+                        "Gemma 4 E2B · NPU", "Built for your Snapdragon 8 Elite's NPU by the community, not Google. 16K memory, light on battery, text only.",
+                        2_353_965_280, npuSoc = "SM8750", revision = "2687ca17",
+                    ),
+                )
+                add(
+                    Suggestion(
+                        "Fertroll10/gemma-4-E2B-it-litert-lm-npu", "gemma-4-E2B-it-v3_Qualcomm_SM8750.litertlm",
+                        "Gemma 4 E2B · NPU, 4K memory", "Loads faster but forgets sooner. Use it if the 16K one won't load.",
+                        2_310_744_288, npuSoc = "SM8750", revision = "2687ca17",
                     ),
                 )
             }

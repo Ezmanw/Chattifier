@@ -13,6 +13,7 @@ import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.LogSeverity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,15 +86,18 @@ class EngineManager(
         val model = modelArg ?: models.byId(settings.activeModelId) ?: models.models.value.firstOrNull()
             ?: throw IllegalStateException("No model installed yet. Get one from the Models tab.")
         val wanted = settings.backend
-        // NPU builds are compiled for one context size, so there's no point asking them for more.
-        val context0 = if (model.npuOnly) settings.contextTokens else maxOf(settings.contextTokens, minContext)
+        val chosen = if (model.npuOnly) minOf(settings.contextTokens, model.npuContext) else settings.contextTokens
+        val context0 = if (model.npuOnly) chosen else maxOf(settings.contextTokens, minContext)
         val key = model.id to wanted
         val st = state.value
         if (loadedModel != null && loadedKey == key && askedContext >= context0 && st is EngineState.Ready) return st
 
+        val switching = loadedModel != null
         closeLocked()
+        // Drivers hand memory back a moment after the old model is gone; NPU loads fail without it.
+        if (switching && model.npuOnly) delay(1_500)
         val errors = mutableListOf<String>()
-        for ((backend, tokens) in fallbackChain(model, wanted).flatMap { b -> listOf(context0, settings.contextTokens).distinct().map { b to it } }) {
+        for ((backend, tokens) in fallbackChain(model, wanted).flatMap { b -> listOf(context0, chosen, 4_096).filter { it <= context0 }.distinct().map { b to it } }) {
             _state.value = EngineState.Loading(model, backend)
             try {
                 loadedModel = withContext(Dispatchers.IO) {
@@ -114,7 +118,7 @@ class EngineManager(
                 return EngineState.Ready(model, backend, note).also { _state.value = it }
             } catch (t: Throwable) {
                 Log.w(TAG, "Loading ${model.name} on $backend failed", t)
-                errors += "${backend.label}: ${t.message?.lineSequence()?.lastOrNull { it.isNotBlank() } ?: t}"
+                errors += "${backend.label}: " + if (model.kind == EngineKind.LITERT) LoadErrors.explain(t, model) else t.message?.lineSequence()?.lastOrNull { it.isNotBlank() } ?: "$t"
             }
         }
         val msg = "Couldn't load ${model.name}.\n" + errors.joinToString("\n")

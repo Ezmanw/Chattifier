@@ -13,8 +13,8 @@ android {
         // 31: dynamic colour, on-device SpeechRecognizer, and wireless debugging (11+) everywhere.
         minSdk = 31
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
         // The built-in Linux shell (PRoot) and the NPU runtime are arm64-only, and so is every
         // phone this is meant for. x86_64 is kept so the UI still runs on the emulator.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
@@ -46,6 +46,7 @@ android {
             "**/libQnnHtpV69*.so",
             "**/libQnnHtpV73*.so",
             "**/libQnnHtpV75*.so",
+            "**/libQnnHtpV85*.so",
         )
         resources.excludes += listOf(
             "/META-INF/{AL2.0,LGPL2.1}",

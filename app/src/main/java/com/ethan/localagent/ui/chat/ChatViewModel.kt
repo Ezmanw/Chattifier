@@ -145,6 +145,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val reply = ChatMessage(role = Role.ASSISTANT, text = "")
         _ui.update { it.copy(generating = true, chat = it.chat.copy(messages = it.chat.messages + reply)) }
         job = viewModelScope.launch {
+            var opened = false
             try {
                 val settings = c.prefs.current()
                 val session = c.engine.sessionFor(
@@ -153,6 +154,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     history = history,
                     forceNew = forceNew || !c.engine.owns(this@ChatViewModel),
                 )
+                opened = true
                 session.send(Turn.User(user.text, user.attachments)).collect { chunk ->
                     if (chunk.text.isNotEmpty()) updateReply(reply.id) { it.copy(text = it.text + chunk.text) }
                 }
@@ -161,7 +163,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                updateReply(reply.id) { it.copy(text = it.text.ifBlank { e.message ?: "Something went wrong" }, error = it.text.isBlank()) }
+                // Changing the model closes the old one mid-reply, which surfaces as "Socket closed".
+                val switched = opened && !c.engine.owns(this@ChatViewModel)
+                updateReply(reply.id) { it.copy(text = it.text.ifBlank { if (switched) "Stopped because the model was changed. Tap the refresh arrow to ask the new one." else e.message ?: "Something went wrong" }, error = it.text.isBlank()) }
             } finally {
                 _ui.update { it.copy(generating = false, chat = it.chat.copy(updatedAt = System.currentTimeMillis(), modelId = c.engine.current?.id)) }
                 c.chats.save(_ui.value.chat)

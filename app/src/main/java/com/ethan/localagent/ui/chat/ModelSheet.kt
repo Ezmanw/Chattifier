@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -103,18 +104,21 @@ fun ModelSheet(
             }
 
             Text("Memory (context)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp))
-            Row(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(2048, 4096, 8192, 16384).forEach { n ->
+            FlowRow(Modifier.padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(2048, 4096, 8192, 16384, 32768).forEach { n ->
                     FilterChip(
                         selected = settings.contextTokens == n,
                         onClick = {
-                            update { it.copy(contextTokens = n) }
-                            scope.launch { ctx.app.engine.unload(); runCatching { ctx.app.engine.ensureLoaded() } }
+                            scope.launch { ctx.app.prefs.update { it.copy(contextTokens = n) }; ctx.app.engine.unload(); runCatching { ctx.app.engine.ensureLoaded() } }
                         },
                         label = { Text("${n / 1024}K") },
                     )
                 }
             }
+            Text(
+                if (active?.npuOnly == true) "This NPU model was built with ${active.npuContext / 1024}K and can't go higher." else "More memory means longer chats and bigger projects, but uses more RAM.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+            )
         }
     }
 }

@@ -70,7 +70,9 @@ class Prefs(private val context: Context) {
         val activeModel = stringPreferencesKey("active_model")
         val backend = stringPreferencesKey("backend")
         val temperature = floatPreferencesKey("temperature")
+        /** Written by older versions on every save, chosen or not, so 4096 here means nothing. */
         val contextTokens = intPreferencesKey("context_tokens")
+        val contextChosen = intPreferencesKey("context_chosen")
         val systemPrompt = stringPreferencesKey("system_prompt")
         val hfToken = stringPreferencesKey("hf_token")
         val voice = stringPreferencesKey("voice")
@@ -94,6 +96,12 @@ class Prefs(private val context: Context) {
         val wearShort = booleanPreferencesKey("wear_short")
     }
 
+    /** As much model memory as this phone has room for. */
+    private val roomyContext: Int by lazy {
+        val info = android.app.ActivityManager.MemoryInfo().also { context.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it) }
+        defaultContext(info.totalMem)
+    }
+
     val settings: Flow<Settings> = context.dataStore.data.map { it.toSettings() }
 
     suspend fun current(): Settings = settings.first()
@@ -104,7 +112,7 @@ class Prefs(private val context: Context) {
             activeModelId = this[K.activeModel],
             backend = this[K.backend]?.let { runCatching { ComputeBackend.valueOf(it) }.getOrNull() } ?: d.backend,
             temperature = this[K.temperature] ?: d.temperature,
-            contextTokens = this[K.contextTokens] ?: d.contextTokens,
+            contextTokens = this[K.contextChosen] ?: this[K.contextTokens]?.takeIf { it != d.contextTokens } ?: roomyContext,
             systemPrompt = this[K.systemPrompt] ?: d.systemPrompt,
             hfToken = this[K.hfToken] ?: "",
             voiceName = this[K.voice],
@@ -139,7 +147,8 @@ class Prefs(private val context: Context) {
             set(K.activeModel, s.activeModelId)
             set(K.backend, s.backend.name)
             set(K.temperature, s.temperature)
-            set(K.contextTokens, s.contextTokens)
+            // Only a real choice is stored, so the default can keep following the phone's memory.
+            if (s.contextTokens != p.toSettings().contextTokens) set(K.contextChosen, s.contextTokens)
             set(K.systemPrompt, s.systemPrompt)
             set(K.hfToken, s.hfToken)
             set(K.voice, s.voiceName)
@@ -164,3 +173,6 @@ class Prefs(private val context: Context) {
         }
     }
 }
+
+/** Phones report a little less than the size on the box, hence the slack. */
+internal fun defaultContext(ramBytes: Long): Int = when (ramBytes shr 30) { in 11..Long.MAX_VALUE -> 16_384; in 7..10 -> 8_192; else -> 4_096 }

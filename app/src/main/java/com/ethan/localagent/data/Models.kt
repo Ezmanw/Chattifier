@@ -61,6 +61,10 @@ data class ModelEntry(
     /** NPU builds are compiled ahead of time for one chip and can't run anywhere else. */
     val npuOnly: Boolean get() = npuSoc != null
 
+    /** NPU builds have their memory size baked in. It's 4K unless the file name says otherwise (e.g. "_4k-16k"). */
+    val npuContext: Int
+        get() = (Regex("(\\d+)k(?![a-z0-9])", RegexOption.IGNORE_CASE).findAll(fileName).maxOfOrNull { it.groupValues[1].toInt() } ?: 4).coerceIn(1, 128) * 1024
+
     fun supports(backend: ComputeBackend): Boolean = when {
         kind == EngineKind.SPEECH -> backend == ComputeBackend.CPU
         kind == EngineKind.GGUF -> backend != ComputeBackend.NPU

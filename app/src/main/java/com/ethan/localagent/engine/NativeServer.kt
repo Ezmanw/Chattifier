@@ -104,7 +104,7 @@ class NativeServer(
     override fun close() {
         process?.let { p ->
             p.destroy()
-            if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+            if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly().waitFor(3, TimeUnit.SECONDS)
         }
         process = null
     }

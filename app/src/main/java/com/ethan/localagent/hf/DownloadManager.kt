@@ -34,7 +34,7 @@ sealed interface DownloadStatus {
 
 enum class FileRole { MAIN, PROJECTOR, VOCODER, SPEAKER }
 
-data class BundleFile(val path: String, val size: Long, val role: FileRole = FileRole.MAIN)
+data class BundleFile(val path: String, val size: Long, val role: FileRole = FileRole.MAIN, val revision: String = "main")
 
 /** One model to fetch: usually a single file, or a bundle (GGUF + encoder, speech model parts). */
 data class DownloadTask(
@@ -181,7 +181,7 @@ class DownloadManager(
     private suspend fun fetch(task: DownloadTask, f: BundleFile, part: File, before: Long) {
         val existing = if (part.exists()) part.length() else 0L
         val token = prefs.current().hfToken
-        val req = Request.Builder().url(HuggingFace.resolveUrl(task.repo, f.path)).apply {
+        val req = Request.Builder().url(HuggingFace.resolveUrl(task.repo, f.path, f.revision)).apply {
             if (token.isNotBlank()) header("Authorization", "Bearer $token")
             if (existing > 0) header("Range", "bytes=$existing-")
         }.build()
