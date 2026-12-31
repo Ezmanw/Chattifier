@@ -197,9 +197,10 @@ class HuggingFace(private val http: OkHttpClient, private val prefs: Prefs) {
             )
             add(
                 Suggestion(
-                    "maternion/Nemotron-Labs-Dory2.0-4B-GGUF", "NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf",
+                    // Plain Q4_K/Q6_K only: other "Q4_K_M" files mix in IQ3 layers the NPU can't run.
+                    "niruai/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF", "Dory2.0-4B-Q4_K_M.gguf",
                     "NVIDIA Dory 2.0 4B", "NVIDIA's new thinker, strong at code for its size. English only, and slow because it thinks first. Experimental.",
-                    2_763_124_960, revision = "8741fc13ab9622777d0f4a7c7ca97c2ef20f0465",
+                    2_693_927_648, revision = "6f16393cbbf5ad26a29b52dbc61e57852aaeac87",
                 ),
             )
             add(
