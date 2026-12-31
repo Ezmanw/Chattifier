@@ -1,0 +1,2342 @@
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index e037e715..b66dcf00 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -86,6 +86,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "DistilBertForSequenceClassification": "bert",
+     "DistilBertModel": "bert",
+     "DomynEdgeForCausalLM": "domynedge",
++    "Dory2ForCausalLM": "dory2",
+     "Dots1ForCausalLM": "dots1",
+     "Dots3NoteForCausalLM": "dots3",
+     "Dots3NoteForConditionalGeneration": "dots3",
+diff --git a/conversion/dory2.py b/conversion/dory2.py
+new file mode 100644
+index 00000000..8f03d519
+--- /dev/null
++++ b/conversion/dory2.py
+@@ -0,0 +1,129 @@
++from __future__ import annotations
++
++import json
++
++import torch
++
++from .base import LazyTorchTensor, ModelBase, TextModel, gguf
++
++
++@ModelBase.register("Dory2ForCausalLM")
++@ModelBase.example("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16")
++class Dory2Model(TextModel):
++    model_arch = gguf.MODEL_ARCH.DORY2
++
++    def set_vocab(self):
++        self._set_vocab_gpt2()
++
++    def set_gguf_parameters(self):
++        if self.find_hparam(["hidden_act"]) != "relu2":
++            raise ValueError("Dory 2.0 requires relu2 activation")
++        if self.fuse_qkv:
++            raise ValueError("Dory 2.0 requires separate Q/K/V projections")
++
++        super().set_gguf_parameters()
++        w = self.gguf_writer
++        w.add_input_layer_count(self.find_hparam(["n_input_layers"]))
++        w.add_recurrent_layer_count(self.find_hparam(["n_recurrent_layers"]))
++        w.add_output_layer_count(self.find_hparam(["n_output_layers"]))
++        w.add_num_loops(self.find_hparam(["n_recurrent_loops"]))
++        patterns = {"linear_attention": "M", "full_attention": "*", "mlp": "-"}
++        w.add_layer_pattern("".join(patterns[t] for t in self.find_hparam(["layer_types"])))
++        w.add_recurrent_kv_cache_mode(self.hparams.get("recurrent_kv_cache_mode", "per_loop"))
++        w.add_loop_conditioning_hidden_size(self.find_hparam(["loop_conditioning_hidden_size"]))
++        w.add_loop_conditioning_max_loops(self.find_hparam(["loop_conditioning_max_loops"]))
++        w.add_loop_adapter_rank(self.find_hparam(["loop_adapter_rank"]))
++        w.add_loop_input_mixing(self.find_hparam(["loop_input_mixing"]))
++        w.add_ssm_conv_kernel(self.find_hparam(["linear_conv_kernel_dim"]))
++        w.add_ssm_inner_size(self.find_hparam(["linear_num_value_heads"]) * self.find_hparam(["linear_value_head_dim"]))
++        w.add_ssm_state_size(self.find_hparam(["linear_key_head_dim"]))
++        w.add_ssm_time_step_rank(self.find_hparam(["linear_num_value_heads"]))
++        w.add_ssm_group_count(self.find_hparam(["linear_num_key_heads"]))
++        w.add_ssm_householder_count(self.find_hparam(["linear_num_householder"]))
++
++    # Per-matrix quantized checkpoints (config "per_tensor_quantization") mix BF16, NVFP4 and MXFP8
++    # matrices. NVFP4 matrices and their per-tensor scale are written natively by the base class.
++    # ggml has no MXFP8 type, so MXFP8 matrices are written as BF16: an MXFP8 value is an E4M3
++    # value times a power of two, which BF16 holds exactly (checked for every element).
++    # With --fp8-as-q8 they are written as Q8_0 instead, which is smaller but not exact.
++    def prepare_tensors(self):
++        self._prepare_per_matrix_quantization()
++        super().prepare_tensors()
++
++    def _prepare_per_matrix_quantization(self):
++        spec = self.hparams.get("per_tensor_quantization")
++        if not spec:
++            return
++        if self.ftype != gguf.LlamaFileType.MOSTLY_BF16:
++            raise ValueError("Per-matrix quantized Dory 2.0 checkpoints must be converted with --outtype bf16")
++        with open(self.dir_model / spec.get("allocation", "quantization_allocation.json"), encoding="utf-8") as f:
++            formats = json.load(f)["formats"]
++        tensors = self.model_tensors
++        aux = {n for n in tensors if n.endswith((".weight_scale", ".weight_scale_2"))}
++        if set(formats) != set(tensors) - aux:
++            raise ValueError("quantization allocation does not match the checkpoint tensors")
++        expected = set()
++        for name, fmt in formats.items():
++            scale, scale2 = name + "_scale", name + "_scale_2"
++            if fmt in ("NVFP4", "MXFP8") and scale not in tensors:
++                raise ValueError(f"{fmt} tensor {name!r} is missing its block scale")
++            if fmt == "NVFP4":
++                if tensors[name]().dtype != torch.uint8 or tensors[scale]().dtype != torch.float8_e4m3fn:
++                    raise ValueError(f"NVFP4 tensor {name!r} has unexpected storage")
++                if scale2 not in tensors:
++                    raise ValueError(f"NVFP4 tensor {name!r} is missing its per-tensor scale")
++                blocks = LazyTorchTensor.to_eager(tensors[scale]())
++                # E4M3FN byte 0x7f is NaN and the high bit encodes the sign.
++                if (blocks.view(torch.uint8) >= 0x7f).any():
++                    raise ValueError(f"NVFP4 tensor {name!r} requires finite nonnegative block scales")
++                factor = LazyTorchTensor.to_eager(tensors[scale2]())
++                if factor.numel() != 1 or not factor.is_floating_point() or not 0 <= factor.item() < float("inf"):
++                    raise ValueError(f"NVFP4 tensor {name!r} has an invalid per-tensor scale")
++                expected |= {scale, scale2}
++            elif fmt == "MXFP8":
++                weight, block_scale = tensors[name], tensors.pop(scale)
++                if weight().dtype != torch.float8_e4m3fn or block_scale().dtype != torch.uint8:
++                    raise ValueError(f"MXFP8 tensor {name!r} has unexpected storage")
++                tensors[name] = lambda n=name, w=weight, s=block_scale: self._dequant_mxfp8(n, w(), s())
++                if self._fp8_as_q8:
++                    # opt-in (--fp8-as-q8): smaller, but these matrices are re-quantized and no longer exact
++                    self._fp8_dequantized.add(name)
++                aux.discard(scale)
++            elif fmt == "BF16":
++                if tensors[name]().dtype != torch.bfloat16:
++                    raise ValueError(f"BF16 tensor {name!r} has unexpected storage")
++            else:
++                raise ValueError(f"Unsupported format {fmt!r} for {name!r}")
++        if aux != expected:
++            raise ValueError("unexpected quantization scale tensors in the checkpoint")
++        # W4A16: 4-bit weights, activations stay in floating point
++        self.hparams["quantization_config"] = {"quant_algo": "W4A16_NVFP4"}
++
++    @staticmethod
++    def _dequant_mxfp8(name, weight, block_scale):
++        weight = LazyTorchTensor.to_eager(weight)
++        block_scale = LazyTorchTensor.to_eager(block_scale)
++        n, k = weight.shape
++        if tuple(block_scale.shape) != (n, k // 32) or k % 32:
++            raise ValueError(f"MXFP8 tensor {name!r} has incompatible shapes")
++        if (block_scale == 255).any():
++            raise ValueError(f"MXFP8 tensor {name!r} has a NaN E8M0 scale")
++        # value = E4M3 element * 2^(E8M0 block exponent - 127), one exponent per 32 elements of a row
++        exponent = block_scale.to(torch.float64) - 127.0
++        data = (weight.to(torch.float64).reshape(n, k // 32, 32) * torch.exp2(exponent).unsqueeze(-1)).reshape(n, k)
++        out = data.to(torch.bfloat16)
++        if not torch.isfinite(data).all() or not torch.equal(out.to(torch.float64), data):
++            raise ValueError(f"MXFP8 tensor {name!r} is not exactly representable in BF16")
++        return out.to(torch.float32)
++
++    def modify_tensors(self, data_torch, name, bid):
++        mapped = self.map_tensor_name(name)
++        if name.endswith(".A_log"):
++            data_torch = -torch.exp(data_torch.float())
++        elif name.endswith(".dt_bias"):
++            mapped += ".bias"
++        elif not mapped.endswith((".weight", ".bias")):
++            mapped += ".weight"
++        if name.endswith(".conv1d.weight"):
++            data_torch = data_torch.squeeze(1)
++        yield mapped, data_torch
+diff --git a/docs/models.md b/docs/models.md
+index f466d76e..78749e8d 100644
+--- a/docs/models.md
++++ b/docs/models.md
+@@ -10,6 +10,8 @@ You can use any `llama.cpp`-compatible model from [Hugging Face](https://hugging
+ llama cli -hf ggml-org/gemma-3-1b-it-GGUF
+ ```
+ 
++For NVIDIA-Nemotron-Labs-Dory2.0-4B, use `-hf nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`.
++
+ You can use the same CLI invocation to download from other sites, by pointing the `MODEL_ENDPOINT` environment variable to an endpoint compatible with the Hugging Face API.
+ `llama.cpp` can also run models you have downloaded locally to your filesystem.
+ 
+diff --git a/docs/ops/CPU.csv b/docs/ops/CPU.csv
+index 5d65a573..1e19217e 100644
+--- a/docs/ops/CPU.csv
++++ b/docs/ops/CPU.csv
+@@ -23869,6 +23869,22 @@
+ "CPU","GATED_DELTA_NET","type=f32,head_count=8,head_size=128,n_seq_tokens=4,n_seqs=1,v_repeat=1,permuted=0,kda=0,K=4,correlated=0,padded_v=0,padded_q=0,permuted_k=0","support","1","yes","CPU"
+ "CPU","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=4,n_seqs=2,v_repeat=1,permuted=0,kda=1,K=4,correlated=0,padded_v=0,padded_q=0,permuted_k=0","support","1","yes","CPU"
+ "CPU","GATED_DELTA_NET","type=f32,head_count=8,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,permuted=0,kda=1,K=4,correlated=0,padded_v=0,padded_q=0,permuted_k=0","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=1,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=2,head_size=32,n_seq_tokens=65,n_seqs=2,v_repeat=2,permuted=1,kda=0,correlated=0,padded_v=1,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=0,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=0,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=1,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=1,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=1,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64,type_qkv=bf16","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=2,head_size=32,n_seq_tokens=65,n_seqs=2,v_repeat=2,permuted=1,kda=0,correlated=0,padded_v=1,padded_q=0,permuted_k=0,key_size=64,type_qkv=bf16","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=0,type_qkv=bf16,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=0,type_qkv=bf16,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=1,type_qkv=bf16,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=1,type_qkv=bf16,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=96,head_size=32,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=1,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=32","support","1","yes","CPU"
++"CPU","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=32,type_qkv=bf16","support","1","yes","CPU"
+ "CPU","LIGHTNING_INDEXER","hsk=128,nh=4,kv=256,nb=1,ns=1,nm=1,type_K=f32","support","1","yes","CPU"
+ "CPU","LIGHTNING_INDEXER","hsk=128,nh=4,kv=256,nb=1,ns=1,nm=1,type_K=f16","support","1","yes","CPU"
+ "CPU","LIGHTNING_INDEXER","hsk=128,nh=4,kv=256,nb=1,ns=1,nm=1,type_K=bf16","support","1","yes","CPU"
+diff --git a/docs/ops/CUDA.csv b/docs/ops/CUDA.csv
+index 2b8c8b7a..85fb2932 100644
+--- a/docs/ops/CUDA.csv
++++ b/docs/ops/CUDA.csv
+@@ -18771,3 +18771,19 @@
+ "CUDA0","CROSS_ENTROPY_LOSS_BACK","type=f32,ne=[30000,1,1,1]","support","1","yes","CUDA"
+ "CUDA0","OPT_STEP_ADAMW","type=f32,ne=[10,5,4,3]","support","1","yes","CUDA"
+ "CUDA0","OPT_STEP_SGD","type=f32,ne=[10,5,4,3]","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=1,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=2,head_size=32,n_seq_tokens=65,n_seqs=2,v_repeat=2,permuted=1,kda=0,correlated=0,padded_v=1,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=0,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=0,key_size=64","support","0","no","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=1,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=1,key_size=64","support","0","no","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=1,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64,type_qkv=bf16","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=2,head_size=32,n_seq_tokens=65,n_seqs=2,v_repeat=2,permuted=1,kda=0,correlated=0,padded_v=1,padded_q=0,permuted_k=0,key_size=64,type_qkv=bf16","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=0,type_qkv=bf16,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=0,type_qkv=bf16,key_size=64","support","0","no","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=1,type_qkv=bf16,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=1,type_qkv=bf16,key_size=64","support","0","no","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=96,head_size=32,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=1,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","0","no","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=32","support","0","no","CUDA"
++"CUDA0","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=32,type_qkv=bf16","support","0","no","CUDA"
+diff --git a/docs/ops/Metal.csv b/docs/ops/Metal.csv
+index 8d38300a..e21b0083 100644
+--- a/docs/ops/Metal.csv
++++ b/docs/ops/Metal.csv
+@@ -15954,3 +15954,12 @@
+ "MTL0","GATED_DELTA_NET","type=f32,head_count=8,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,permuted=0,kda=1","support","1","yes","MTL"
+ "MTL0","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=4,n_seqs=2,v_repeat=1,permuted=1,kda=1","support","1","yes","MTL"
+ "MTL0","GATED_DELTA_NET","type=f32,head_count=4,head_size=16,n_seq_tokens=4,n_seqs=2,v_repeat=1,permuted=1,kda=1","support","0","no","MTL"
++"MTL0","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=1,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","type=f32,head_count=2,head_size=32,n_seq_tokens=65,n_seqs=2,v_repeat=2,permuted=1,kda=0,correlated=0,padded_v=1,padded_q=0,permuted_k=0,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=0,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=0,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=0,n_pend=4,keep=1,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","head_count=2,head_size=32,n_seq_tokens=4,n_seqs=2,v_repeat=2,kda=1,n_pend=4,keep=1,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","type=f32,head_count=96,head_size=32,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","type=f32,head_count=4,head_size=32,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=1,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=64","support","1","yes","MTL"
++"MTL0","GATED_DELTA_NET","type=f32,head_count=4,head_size=64,n_seq_tokens=3,n_seqs=1,v_repeat=1,permuted=0,kda=0,correlated=0,padded_v=0,padded_q=0,permuted_k=0,key_size=32","support","1","yes","MTL"
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 9a824d40..6fa368aa 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2485,16 +2485,16 @@ extern "C" {
+     // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
+     // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
+     //
+-    // tensor shapes (S_k == S_v, H_v % H_k == 0):
++    // tensor shapes (H_v % H_k == 0):
+     //   q, k  : [S_k, H_k, n_tokens, n_seqs]
+     //   v     : [S_v, H_v, n_tokens, n_seqs]
+-    //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
++    //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_k, H_v, n_tokens, n_seqs] (KDA)
+     //   beta  : [1, H_v, n_tokens, n_seqs]
+-    //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
++    //   state : [S_k, S_v, H_v, n_seqs] -- initial recurrent state s0
+     //
+     // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
+     //
+-    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
++    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_k, S_v, H_v, n_seqs]
+     //
+     // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
+     // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 207f1b88..71f8c4ea 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -909,7 +909,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1);
+         GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1);
+         GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1);
+-        // state shape is [S_v, S_v, H_v, n_seqs] (s0 only); the heads dim is its own axis 2,
++        // state shape is [S_k, S_v, H_v, n_seqs] (s0 only); the heads dim is its own axis 2,
+         // so a head-aligned split on the input cache lands on axis 2 here.
+         GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0);
+         return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2e7e0ed7..b0745274 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1046,6 +1046,13 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
+ 
+ bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
+     GGML_ASSERT(device);
++    // Limit rectangular GDN to CPU, CUDA and Metal. Meta devices delegate to their constituent devices.
++    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[0]->ne[0] != op->src[2]->ne[0] && device->reg != nullptr) {
++        const char * name = ggml_backend_reg_name(device->reg);
++        if (strcmp(name, "CPU") != 0 && strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
++            return false;
++        }
++    }
+     return device->iface.supports_op(device, op);
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index b9f67bab..5cfd8285 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3228,10 +3228,11 @@ struct ggml_cplan ggml_graph_plan(
+                     } break;
+                 case GGML_OP_GATED_DELTA_NET:
+                     {
++                        const int64_t S_k  = node->src[0]->ne[0];
+                         const int64_t S_v  = node->src[2]->ne[0];
+                         const int64_t K    = ggml_get_op_params_i32(node, 0);
+                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
+-                        const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);
++                        const int64_t per_thread = MAX(S_k, S_v) + (K > 1 || keep ? S_k * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 2 * S_k + S_v : 0);
+                         cur = per_thread * sizeof(float) * n_tasks;
+                     } break;
+                 case GGML_OP_COUNT:
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f1886918..1087fcc1 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11337,6 +11337,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     ggml_tensor * src_beta  = dst->src[4];
+     ggml_tensor * src_state = dst->src[5];
+ 
++    const int64_t S_k      = src_q->ne[0];
+     const int64_t S_v      = src_v->ne[0];
+     const int64_t H        = src_v->ne[1];
+     const int64_t n_tokens = src_v->ne[2];
+@@ -11349,7 +11350,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     GGML_ASSERT(ggml_is_contiguous(src_beta));
+     GGML_ASSERT(ggml_is_contiguous(src_state));
+ 
+-    GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_v);
++    GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_k);
+     GGML_ASSERT(src_beta->ne[0] == 1);
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
+@@ -11362,9 +11363,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     GGML_TENSOR_LOCALS(size_t,  nbg, src_g, nb);
+     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
+ 
+-    const bool kda = (neg0 == S_v);
++    const bool kda = (neg0 == S_k);
+ 
+-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
++    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
+     const int64_t K = ggml_get_op_params_i32(dst, 0);
+     GGML_ASSERT(K >= 1);
+     // per-seq stride in floats (seq s starts at state + s * seq_stride)
+@@ -11381,19 +11382,20 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
+     constexpr bool convert_qkv = !std::is_same_v<T, float>;
+ 
+-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (convert_qkv ? 3 * S_v : 0);
++    const int64_t scratch_size = std::max(S_k, S_v);
++    const int64_t per_thread = scratch_size + (K > 1 || keep ? S_k * S_v : 0) + (convert_qkv ? 2 * S_k + S_v : 0);
+     const int ith = params->ith;
+     GGML_ASSERT(params->wsize >= (params->nth * per_thread + CACHE_LINE_SIZE_F32) * sizeof(float));
+ 
+     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
+-    float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
+-    float * qkv_rows    = convert_qkv ? (delta + S_v + (state_work ? S_v * S_v : 0)) : nullptr;
++    float * state_work  = K > 1 || keep ? (delta + scratch_size) : nullptr;
++    float * qkv_rows    = convert_qkv ? (delta + scratch_size + (state_work ? S_k * S_v : 0)) : nullptr;
+ 
+     // output layout: [attn_scores | new_states]
+     // attn_scores: S_v * H * n_tokens * n_seqs    floats
+-    // new_states:  S_v * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
++    // new_states:  S_k * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
+     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
+-    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
++    const int64_t state_size_per_snap = S_k * S_v * H * n_seqs;
+     float * attn_out_base  = (float *)dst->data;
+     float * state_out_base = (float *)dst->data + attn_score_elems;
+ 
+@@ -11407,7 +11409,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const int64_t rq3 = nev3 / neq3;
+     const int64_t rk3 = nev3 / nek3;
+ 
+-    const float scale = 1.0f / sqrtf((float) S_v);
++    const float scale = 1.0f / sqrtf((float) S_k);
+ 
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
+         const int64_t iv1 = ir % H; // head_index
+@@ -11423,12 +11425,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         // For K>1, work in scratch and copy out per-token when the slot is in range.
+         float * s_out = (K > 1 || keep)
+             ? state_work
+-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
++            : state_out_base + (iv3 * H + iv1) * S_k * S_v;
+ 
+         // copy input state into the working buffer and operate in-place
+-        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
+-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
++        // state layout [S_k, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
++        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_k * S_v;
++        memcpy(s_out, s_in, S_k * S_v * sizeof(float));
+ 
+         if (src_pk) {
+             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+@@ -11445,30 +11447,30 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+ 
+                 if (kda) {
+-                    for (int64_t i = 0; i < S_v; ++i) {
++                    for (int64_t i = 0; i < S_k; ++i) {
+                         delta[i] = expf(g_d[i]);
+                     }
+                     for (int64_t j = 0; j < S_v; ++j) {
+-                        ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
++                        ggml_vec_mul_f32(S_k, &s_out[j * S_k], &s_out[j * S_k], delta);
+                     }
+                 } else {
+-                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
++                    ggml_vec_scale_f32(S_k * S_v, s_out, expf(g_d[0]));
+                 }
+ 
+                 for (int64_t j = 0; j < S_v; ++j) {
+                     float sum = 0.0f;
+-                    ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
++                    ggml_vec_dot_f32(S_k, &sum, 0, &s_out[j * S_k], 0, k_d, 0, 1);
+                     delta[j] = (v_d[j] - sum) * beta_val;
+                 }
+ 
+                 for (int64_t j = 0; j < S_v; ++j) {
+-                    ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
++                    ggml_vec_mad_f32(S_k, &s_out[j * S_k], k_d, delta[j]);
+                 }
+             }
+ 
+             // the committed state, the new tokens go on in the scratch
+             if (keep) {
+-                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
++                memcpy(state_out_base + (iv3 * H + iv1) * S_k * S_v, s_out, S_k * S_v * sizeof(float));
+             }
+         }
+ 
+@@ -11484,14 +11486,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             const float * k_d;
+             const float * v_d;
+             if constexpr (convert_qkv) {
++                for (int64_t i = 0; i < S_k; ++i) {
++                    qkv_rows[i]       = type_conversion_table<T>::to_f32(q_t[i]);
++                    qkv_rows[S_k + i] = type_conversion_table<T>::to_f32(k_t[i]);
++                }
+                 for (int64_t i = 0; i < S_v; ++i) {
+-                    qkv_rows[i]           = type_conversion_table<T>::to_f32(q_t[i]);
+-                    qkv_rows[S_v + i]     = type_conversion_table<T>::to_f32(k_t[i]);
+-                    qkv_rows[2 * S_v + i] = type_conversion_table<T>::to_f32(v_t[i]);
++                    qkv_rows[2 * S_k + i] = type_conversion_table<T>::to_f32(v_t[i]);
+                 }
+                 q_d = qkv_rows;
+-                k_d = qkv_rows + S_v;
+-                v_d = qkv_rows + 2 * S_v;
++                k_d = qkv_rows + S_k;
++                v_d = qkv_rows + 2 * S_k;
+             } else {
+                 q_d = q_t;
+                 k_d = k_t;
+@@ -11501,38 +11505,38 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+ 
+-            // state is stored transposed: s_out[j*S_v + i] = S[i][j]
++            // state is stored transposed: s_out[j*S_k + i] = S[i][j]
+             // so row j of s_out = column j of S (contiguous access)
+ 
+             if (kda) {
+                 // precompute exp(g) into delta scratch (reused below)
+-                for (int64_t i = 0; i < S_v; ++i) {
++                for (int64_t i = 0; i < S_k; ++i) {
+                     delta[i] = expf(g_d[i]);
+                 }
+                 // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
+                 for (int64_t j = 0; j < S_v; ++j) {
+-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
++                    ggml_vec_mul_f32(S_k, &s_out[j * S_k], &s_out[j * S_k], delta);
+                 }
+             } else {
+-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
++                ggml_vec_scale_f32(S_k * S_v, s_out, expf(g_d[0]));
+             }
+ 
+             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
+             for (int64_t j = 0; j < S_v; ++j) {
+                 float sum = 0.0f;
+-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
++                ggml_vec_dot_f32(S_k, &sum, 0, &s_out[j * S_k], 0, k_d, 0, 1);
+                 delta[j] = (v_d[j] - sum) * beta_val;
+             }
+ 
+             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
+             for (int64_t j = 0; j < S_v; ++j) {
+-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
++                ggml_vec_mad_f32(S_k, &s_out[j * S_k], k_d, delta[j]);
+             }
+ 
+             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
+             for (int64_t j = 0; j < S_v; ++j) {
+                 float sum = 0.0f;
+-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
++                ggml_vec_dot_f32(S_k, &sum, 0, &s_out[j * S_k], 0, q_d, 0, 1);
+                 attn_data[j] = sum * scale;
+             }
+ 
+@@ -11542,8 +11546,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 const int64_t target_slot = n_tokens - 1 - t;
+                 if (target_slot >= 0 && target_slot < K) {
+                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
+-                                     (iv3 * H + iv1) * S_v * S_v;
+-                    memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
++                                     (iv3 * H + iv1) * S_k * S_v;
++                    memcpy(curr_state_o, s_out, S_k * S_v * sizeof(float));
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-cpu/spacemit/ime.cpp b/ggml/src/ggml-cpu/spacemit/ime.cpp
+index b782ac24..eef64851 100644
+--- a/ggml/src/ggml-cpu/spacemit/ime.cpp
++++ b/ggml/src/ggml-cpu/spacemit/ime.cpp
+@@ -1164,7 +1164,7 @@ class tensor_traits_common : public tensor_traits_base {
+                 return true;
+             case GGML_OP_GATED_DELTA_NET:
+                 // the generic kernel does the replay of pending tokens (op param 1)
+-                if (params->use_ref || ggml_get_op_params_i32(op, 1) != 0) {
++                if (params->use_ref || op->src[0]->ne[0] != op->src[2]->ne[0] || ggml_get_op_params_i32(op, 1) != 0) {
+                     return false;
+                 }
+                 switch (op->src[0]->type) {
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 99b5f615..6e38f72c 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -541,11 +541,12 @@ static int ggml_cuda_try_gdn_cache_fusion(
+     }
+ 
+     const ggml_tensor * src_v     = gdn->src[2];
++    const int64_t       S_k       = gdn->src[0]->ne[0];
+     const int64_t       S_v       = src_v->ne[0];
+     const int64_t       H         = src_v->ne[1];
+     const int64_t       n_tokens  = src_v->ne[2];
+     const int64_t       n_seqs    = src_v->ne[3];
+-    const int64_t       D         = S_v * S_v * H;
++    const int64_t       D         = S_k * S_v * H;
+     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
+     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
+ 
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 380f9a80..931b2b0e 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -13,7 +13,7 @@ constexpr int gdn_cols_per_warp = 4;
+ 
+ // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+ struct gdn_replay_args {
+-    const float *   pk;    // [S_v, H_k, n_pend, n_seqs]
++    const float *   pk;    // [S_k, H_k, n_pend, n_seqs]
+     const float *   pv;    // [S_v, H, n_pend, n_seqs]
+     const float *   pgb;   // [g0, H, 2*n_pend, n_seqs], gates then betas
+     const int32_t * n_rep; // [n_seqs]
+@@ -47,8 +47,8 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const T * row, const
+ 
+ // T: type of q, k and v
+ // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
+-template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
++template <typename T, int S_k, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
++__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_k ? ggml_cuda_get_physical_warp_size() : S_k) * 4, 2)
+ gated_delta_net_cuda(const T *     q,
+                                      const T *     k,
+                                      const T *     v,
+@@ -75,17 +75,17 @@ gated_delta_net_cuda(const T *     q,
+                                      int64_t       state_slot_stride,
+                                      int           K,
+                                      const gdn_replay_args rep) {
+-    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128), "the prologue is for S_v 128 without KDA");
++    static_assert(!prologue || (!KDA && !keep_rs_t && S_k == 128 && S_v == 128), "the prologue requires 128x128 without KDA");
+     const uint32_t h_idx    = blockIdx.x;
+     const uint32_t sequence = blockIdx.y;
+ 
+-    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
+-    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_k ? ggml_cuda_get_physical_warp_size() : S_k;
++    static_assert(S_k % warp_size == 0, "S_k must be a multiple of warp_size");
+     // the warp is split into cols_per_warp segments of lanes_per_col lanes; each segment owns
+     // one state column and reduces within itself
+     constexpr int lanes_per_col = warp_size / cols_per_warp;
+-    constexpr int rows_per_lane = S_v / lanes_per_col;
+-    static_assert(S_v % lanes_per_col == 0, "S_v must be a multiple of lanes_per_col");
++    constexpr int rows_per_lane = S_k / lanes_per_col;
++    static_assert(S_k % lanes_per_col == 0, "S_k must be a multiple of lanes_per_col");
+ 
+     const int lane        = threadIdx.x;
+     const int col_in_warp = lane / lanes_per_col;              // column slot within the warp
+@@ -97,12 +97,12 @@ gated_delta_net_cuda(const T *     q,
+ 
+     float *       attn_data        = dst;
+ 
+-    // input state holds s0 only: [S_v, S_v, H, n_seqs] — seq stride is D = H * S_v * S_v.
+-    // output state layout (per-slot D * n_seqs) — same per-(seq,head) offset as before.
+-    const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+-    const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
++    // input state holds s0 only: [S_k, S_v, H, n_seqs].
++    // output snapshots use the same per-(seq,head) offset.
++    const int64_t state_in_offset      = sequence * H * S_k * S_v + h_idx * S_k * S_v;
++    const int64_t state_out_offset     = (sequence * H + h_idx) * S_k * S_v;
+     state += state_out_offset;
+-    curr_state += state_in_offset + col * S_v;
++    curr_state += state_in_offset + col * S_k;
+     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
+ 
+     float         s_shard[rows_per_lane];
+@@ -157,7 +157,7 @@ gated_delta_net_cuda(const T *     q,
+         if (rep.keep) {
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+-                state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
++                state[col * S_k + r * lanes_per_col + lane_in_col] = s_shard[r];
+             }
+         }
+     }
+@@ -169,7 +169,7 @@ gated_delta_net_cuda(const T *     q,
+ 
+         const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+         const float * beta_t = beta + gb_offset;
+-        const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
++        const float * g_t    = g    + gb_offset * (KDA ? S_k : 1);
+ 
+         float beta_val = *beta_t;
+ 
+@@ -212,7 +212,7 @@ gated_delta_net_cuda(const T *     q,
+                 // keep the inputs of this token pending: one CTA per k head writes k, each column its v
+                 const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+                 if (first && h_idx < neqk1_magic.z) {
+-                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
++                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_k;
+ #pragma unroll
+                     for (int r = 0; r < rows_per_lane; r++) {
+                         dk[r * lanes_per_col + lane_in_col] = k_reg[r];
+@@ -303,7 +303,7 @@ gated_delta_net_cuda(const T *     q,
+ #pragma unroll
+                 for (int r = 0; r < rows_per_lane; r++) {
+                     const int i = r * lanes_per_col + lane_in_col;
+-                    curr_state[col * S_v + i] = s_shard[r];
++                    curr_state[col * S_k + i] = s_shard[r];
+                 }
+             }
+         }
+@@ -316,7 +316,7 @@ gated_delta_net_cuda(const T *     q,
+ #pragma unroll
+         for (int r = 0; r < rows_per_lane; r++) {
+             const int i          = r * lanes_per_col + lane_in_col;
+-            state[col * S_v + i] = s_shard[r];
++            state[col * S_k + i] = s_shard[r];
+         }
+     }
+ }
+@@ -326,7 +326,7 @@ static void launch_gated_delta_net(
+         const T *     q_d, const T *     k_d, const T *     v_d,
+         const float * g_d, const float * b_d, const float * s_d,
+         float * dst_d, float * state_d,
+-        int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
++        int64_t S_k,   int64_t S_v, int64_t H, int64_t n_tokens, int64_t n_seqs,
+         int64_t sq1,   int64_t sq2, int64_t sq3,
+         int64_t sv1,   int64_t sv2, int64_t sv3,
+         int64_t sb1,   int64_t sb2, int64_t sb3,
+@@ -344,16 +344,26 @@ static void launch_gated_delta_net(
+     }
+     // one CTA covers cols_per_warp*num_warps columns (see the kernel)
+     dim3      grid_dims(H, n_seqs, (S_v + cols_per_warp * num_warps - 1) / (cols_per_warp * num_warps));
+-    dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
++    dim3      block_dims(warp_size <= S_k ? warp_size : S_k, num_warps, 1);
+ 
+     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
++    if (S_k != S_v) {
++        GGML_ASSERT(S_k == 64 && S_v == 32 && !KDA && !prologue);
++        if constexpr (!KDA) {
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, 32, false, keep_rs_t, replay>, launch_params,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
++        }
++        return;
++    }
+     if constexpr (!KDA && !keep_rs_t) {
+         if (prologue) {
+-            GGML_ASSERT(S_v == 128);
+-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
++            GGML_ASSERT(S_k == 128 && S_v == 128);
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+@@ -363,26 +373,26 @@ static void launch_gated_delta_net(
+     GGML_ASSERT(!prologue);
+     switch (S_v) {
+         case 16:
+-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, KDA, keep_rs_t, replay>, launch_params,
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, 16, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+             break;
+         case 32:
+-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, KDA, keep_rs_t, replay>, launch_params,
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, 32, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+             break;
+         case 64: {
+-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, KDA, keep_rs_t, replay>, launch_params,
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, 64, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+             break;
+         }
+         case 128: {
+-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, replay>, launch_params,
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+@@ -434,7 +444,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
+ 
+ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
+     const ggml_tensor * v = dst->src[2];
+-    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
++    if (dst->src[0]->ne[0] != 128 || v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
+         return false;
+     }
+     if (dst->src[6] != nullptr) {
+@@ -473,12 +483,13 @@ static void ggml_cuda_op_gated_delta_net_t(
+     GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
+     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
+ 
++    const int64_t S_k      = neq0;
+     const int64_t S_v      = nev0;
+     const int64_t H        = nev1;
+     const int64_t n_tokens = nev2;
+     const int64_t n_seqs   = nev3;
+ 
+-    const bool kda = (src_g->ne[0] == S_v);
++    const bool kda = (src_g->ne[0] == S_k);
+ 
+     GGML_ASSERT(neq1 == nek1);
+     const int64_t neqk1 = neq1;
+@@ -520,17 +531,17 @@ static void ggml_cuda_op_gated_delta_net_t(
+     const int64_t sb2 = pro ? pro->sb2 : nbb2 / sizeof(float);
+     const int64_t sb3 = pro ? pro->sb3 : nbb3 / sizeof(float);
+ 
+-    const float scale = 1.0f / sqrtf((float) S_v);
++    const float scale = 1.0f / sqrtf((float) S_k);
+ 
+     cudaStream_t stream = ctx.stream();
+ 
+-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
++    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
+     const int K = ggml_get_op_params_i32(dst, 0);
+     const bool keep_rs = K > 1;
+ 
+     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
+     float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
+-    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
++    int64_t state_slot_stride = S_k * S_v * H * n_seqs;
+     if (cache != nullptr) {
+         state_d           = cache->data;
+         state_slot_stride = cache->slot_stride;
+@@ -570,7 +581,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+ 
+ #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
+     launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
+-        S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
++        S_k, S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
+         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
+ #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
+ 
+@@ -582,11 +593,11 @@ static void ggml_cuda_op_gated_delta_net_t(
+         rep.a        = pro->a;
+         if (src_pend) {
+             launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+-                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                S_k, S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream, /*prologue =*/ true);
+         } else {
+             launch_gated_delta_net<T, false, false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+-                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                S_k, S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream, /*prologue =*/ true);
+         }
+         return;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f2155076..ef6ff072 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4114,7 +4114,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             }
+             return true;
+         case GGML_OP_GATED_DELTA_NET:
+-            return ggml_are_same_stride(op->src[0], op->src[1]);
++            return ggml_are_same_stride(op->src[0], op->src[1]) &&
++                   (op->src[0]->ne[0] == op->src[2]->ne[0] ||
++                    (op->src[0]->ne[0] == 64 && op->src[2]->ne[0] == 32 && op->src[3]->ne[0] == 1));
+         case GGML_OP_DSV4_HC_COMB:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 1b1e2ee7..58f6ba68 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -780,16 +780,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+     const int ne20 = op->src[2]->ne[0]; // S_v
+     const int ne21 = op->src[2]->ne[1]; // H
+     const int ne30 = op->src[3]->ne[0]; // G
+-    // state is src[5], 4D [S_v, S_v, H_v, n_seqs] (s0 only); K is op param 0.
++    // state is src[5], 4D [S_k, S_v, H_v, n_seqs] (s0 only); K is op param 0.
+     const int K = ggml_get_op_params_i32(op, 0);
+     // replay of pending tokens, see ggml_gated_delta_net_ext
+     const bool replay = op->src[6] != nullptr;
+ 
+-    const int nsg = op->src[2]->ne[0]/32;
++    const int nsg = op->src[0]->ne[0]/32;
+ 
+     GGML_ASSERT(op->src[5]->type == GGML_TYPE_F32);
+     GGML_ASSERT(op->ne[0] == ne20 * ne21);
+-    GGML_ASSERT(ne20 % 32 == 0);
++    GGML_ASSERT(nsg > 0 && ne20 % nsg == 0);
+ 
+     snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index e2d0bcc0..6c14ea8f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -2052,8 +2052,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_RWKV_WKV7:
+             return true;
+-        case GGML_OP_GATED_DELTA_NET:
+-            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[0] % 32 == 0;
++        case GGML_OP_GATED_DELTA_NET: {
++            const int64_t sk = op->src[0]->ne[0];
++            const int64_t sv = op->src[2]->ne[0];
++            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (sk == 32 || sk == 64 || sk == 128) &&
++                   sv <= INT16_MAX && sv % (sk / 32) == 0;
++        }
+         case GGML_OP_SOLVE_TRI:
+             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_MUL_MAT:
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 40b4b174..f3e9e7b8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -284,7 +284,7 @@ static bool ggml_metal_fusion_check_gdn_cache(
+     const int64_t K        = ggml_get_op_params_i32(gdn, 0);
+     const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+ 
+-    const int64_t D         = S_v * S_v * H;
++    const int64_t D         = gdn->src[0]->ne[0] * S_v * H;
+     const int64_t n_written = std::min<int64_t>(n_tokens, K);
+ 
+     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
+diff --git a/ggml/src/ggml-metal/kernels/gated_delta_net.metal b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+index 8e8e0496..bf3456e4 100644
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -28,6 +28,7 @@ kernel void kernel_gated_delta_net_impl(
+ #define G   FC_gated_delta_net_ne30
+ #define K   FC_gated_delta_net_K
+ 
++    constexpr short S_k = 32 * NSG;
+     const uint tx = tpitg.x;
+     const uint ty = tpitg.y;
+ 
+@@ -38,12 +39,12 @@ kernel void kernel_gated_delta_net_impl(
+     const uint i01 = i21 % args.ne01;
+     const uint i11 = i21 % args.ne11;
+ 
+-    const float scale = 1.0f / sqrt((float)S_v);
++    const float scale = 1.0f / sqrt((float)S_k);
+ 
+-    // input state layout [S_v, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
++    // input state layout [S_k, S_v, H, n_seqs] (s0 only): per-seq stride is H*D.
+     // state is stored transposed: M[i20][is] = S[is][i20], so row i20 is contiguous
+-    const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+-    device const float * s_ptr = (device const float *) (s) + state_in_base;
++    const uint state_base = (i23*args.ne21 + i21)*S_v*S_k + i20*S_k;
++    device const float * s_ptr = (device const float *) (s) + state_base;
+ 
+     float ls[NSG];
+ 
+@@ -66,10 +67,8 @@ kernel void kernel_gated_delta_net_impl(
+ 
+     // output state base offset: after attention scores
+     const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
+-    // output state per-slot size: S_v * S_v * H * n_seqs
+-    const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
+-    // per-(seq,head) offset within a slot
+-    const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
++    // output state per-slot size: S_k * S_v * H * n_seqs
++    const uint state_size_per_snap = S_k * S_v * args.ne21 * args.ne23;
+ 
+     // when fused with the cache cpy, write the snapshots straight into the cache buffer using
+     // the slot stride; otherwise append them after the attn scores (nb_out == 0)
+@@ -125,7 +124,7 @@ kernel void kernel_gated_delta_net_impl(
+         }
+ 
+         if (args.keep) {
+-            device float * dst_state = (device float *)state_out + state_out_base;
++            device float * dst_state = (device float *)state_out + state_base;
+             FOR_UNROLL (short j = 0; j < NSG; j++) {
+                 const short is = tx*NSG + j;
+                 dst_state[is] = ls[j];
+@@ -133,7 +132,7 @@ kernel void kernel_gated_delta_net_impl(
+         }
+     }
+ 
+-    for (short t = 0; t < args.ne22; t++) {
++    for (int t = 0; t < args.ne22; t++) {
+         float s_k = 0.0f;
+ 
+         if (G == 1) {
+@@ -184,7 +183,7 @@ kernel void kernel_gated_delta_net_impl(
+         if (K > 1) {
+             const int target_slot = (int)args.ne22 - 1 - (int)t;
+             if (target_slot >= 0 && target_slot < (int)K) {
+-                device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
++                device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_base;
+                 FOR_UNROLL (short j = 0; j < NSG; j++) {
+                     const short is = tx*NSG + j;
+                     dst_state[is] = ls[j];
+@@ -195,7 +194,7 @@ kernel void kernel_gated_delta_net_impl(
+ 
+     // replay with keep: the state output is the state after the replay
+     if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
+-        device float * dst_state = (device float *)state_out + state_out_base;
++        device float * dst_state = (device float *)state_out + state_base;
+         FOR_UNROLL (short j = 0; j < NSG; j++) {
+             const short is = tx*NSG + j;
+             dst_state[is] = ls[j];
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 9ff564a2..378e31c5 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6596,22 +6596,25 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+     GGML_ASSERT(beta->type == GGML_TYPE_F32);
+     GGML_ASSERT(state->type == GGML_TYPE_F32);
+ 
++    const int64_t S_k      = q->ne[0];
+     const int64_t S_v      = v->ne[0];
+     const int64_t H        = v->ne[1];
+     const int64_t n_tokens = v->ne[2];
+     const int64_t n_seqs   = v->ne[3];
+ 
+-    // gate: scalar [1, H, T, B] or vector [S_v, H, T, B] (KDA)
+-    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
++    GGML_ASSERT(k->ne[0] == S_k);
++
++    // gate: scalar [1, H, T, B] or vector [S_k, H, T, B] (KDA)
++    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_k);
+     GGML_ASSERT(beta->ne[0] == 1);
+ 
+-    // state holds the initial state s0 only: [S_v, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
+-    GGML_ASSERT(state->ne[0] == S_v);
++    // state holds the initial state s0 only: [S_k, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
++    GGML_ASSERT(state->ne[0] == S_k);
+     GGML_ASSERT(state->ne[1] == S_v);
+     GGML_ASSERT(state->ne[2] == H);
+     GGML_ASSERT(state->ne[3] == n_seqs);
+     GGML_ASSERT(K >= 1);
+-    const int64_t state_rows = K * S_v * n_seqs;
++    const int64_t state_rows = K * S_k * n_seqs;
+     const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
+     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+ 
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index d6e855d7..f3de090c 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -106,6 +106,15 @@ class Keys:
+         LANGUAGES                  = "general.languages"
+ 
+     class LLM:
++        INPUT_LAYER_COUNT                 = "{arch}.input_layer_count"
++        RECURRENT_LAYER_COUNT             = "{arch}.recurrent_layer_count"
++        OUTPUT_LAYER_COUNT                = "{arch}.output_layer_count"
++        LAYER_PATTERN                     = "{arch}.layer_pattern"
++        RECURRENT_KV_CACHE_MODE           = "{arch}.recurrent_kv_cache_mode"
++        LOOP_CONDITIONING_HIDDEN_SIZE     = "{arch}.loop_conditioning.hidden_size"
++        LOOP_CONDITIONING_MAX_LOOPS       = "{arch}.loop_conditioning.max_loops"
++        LOOP_ADAPTER_RANK                 = "{arch}.loop_adapter_rank"
++        LOOP_INPUT_MIXING                 = "{arch}.loop_input_mixing"
+         VOCAB_SIZE                        = "{arch}.vocab_size"
+         VOCAB_SIZE_OUT                    = "{arch}.vocab_size_out"
+         VOCAB_SIZE_UNPADDED               = "{arch}.vocab_size_unpadded"
+@@ -346,6 +355,7 @@ class Keys:
+         CONTINUATION_LOGIT_LIMIT = "{arch}.metis.continuation_logit_limit"
+ 
+     class SSM:
++        HOUSEHOLDER_COUNT = "{arch}.ssm.householder_count"
+         CONV_KERNEL    = "{arch}.ssm.conv_kernel"
+         DECAY_MIN      = "{arch}.ssm.decay_min"
+         INNER_SIZE     = "{arch}.ssm.inner_size"
+@@ -823,6 +833,7 @@ class MODEL_ARCH(IntEnum):
+     INKLING2         = auto()
+     INKLING2_LOOP    = auto()
+     DOMYN_EDGE       = auto()
++    DORY2            = auto()
+ 
+ 
+ class VISION_PROJECTOR_TYPE(IntEnum):
+@@ -841,6 +852,22 @@ class VISION_PROJECTOR_TYPE(IntEnum):
+ 
+ 
+ class MODEL_TENSOR(IntEnum):
++    LOOP_COND_UP            = auto()
++    LOOP_COND_DOWN          = auto()
++    LOOP_ENTRY_NORM         = auto()
++    LOOP_ENTRY_GAMMA        = auto()
++    LOOP_ENTRY_BETA         = auto()
++    LOOP_EXIT_GATE          = auto()
++    LOOP_INPUT_MIX          = auto()
++    STATE_UPDATE            = auto()
++    STATE_ALPHA             = auto()
++    LOOP_GAMMA              = auto()
++    LOOP_BETA               = auto()
++    LOOP_GATE               = auto()
++    LOOP_ADAPTER_GATE       = auto()
++    LOOP_ADAPTER_UP         = auto()
++    LOOP_ADAPTER_DOWN       = auto()
++
+     TOKEN_EMBD           = auto()
+     TOKEN_EMBD_NORM      = auto()
+     TOKEN_EMBD_PROJ      = auto()
+@@ -1889,6 +1916,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
+     MODEL_ARCH.INKLING2:         "inkling2",
+     MODEL_ARCH.INKLING2_LOOP:    "inkling2_loop",
+     MODEL_ARCH.DOMYN_EDGE:       "domynedge",
++    MODEL_ARCH.DORY2:            "dory2",
+ }
+ 
+ VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
+@@ -1905,6 +1933,22 @@ VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
+ }
+ 
+ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
++    MODEL_TENSOR.LOOP_COND_UP:              "loop_cond_up",
++    MODEL_TENSOR.LOOP_COND_DOWN:            "loop_cond_down",
++    MODEL_TENSOR.LOOP_ENTRY_NORM:           "loop_entry_norm",
++    MODEL_TENSOR.LOOP_ENTRY_GAMMA:          "loop_entry_gamma",
++    MODEL_TENSOR.LOOP_ENTRY_BETA:           "loop_entry_beta",
++    MODEL_TENSOR.LOOP_EXIT_GATE:            "loop_exit_gate",
++    MODEL_TENSOR.LOOP_INPUT_MIX:            "loop_input_mix",
++    MODEL_TENSOR.STATE_UPDATE:              "state_update",
++    MODEL_TENSOR.STATE_ALPHA:               "state_alpha",
++    MODEL_TENSOR.LOOP_GAMMA:                "blk.{bid}.loop_gamma",
++    MODEL_TENSOR.LOOP_BETA:                 "blk.{bid}.loop_beta",
++    MODEL_TENSOR.LOOP_GATE:                 "blk.{bid}.loop_gate",
++    MODEL_TENSOR.LOOP_ADAPTER_GATE:         "blk.{bid}.loop_adapter_gate",
++    MODEL_TENSOR.LOOP_ADAPTER_UP:           "blk.{bid}.loop_adapter_up",
++    MODEL_TENSOR.LOOP_ADAPTER_DOWN:         "blk.{bid}.loop_adapter_down",
++
+     MODEL_TENSOR.TOKEN_EMBD:                "token_embd",
+     MODEL_TENSOR.TOKEN_EMBD_NORM:           "token_embd_norm",
+     MODEL_TENSOR.TOKEN_EMBD_PROJ:           "token_embd_proj",
+@@ -2751,6 +2795,41 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+ }
+ 
+ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
++    MODEL_ARCH.DORY2: [
++        MODEL_TENSOR.TOKEN_EMBD,
++        MODEL_TENSOR.OUTPUT_NORM,
++        MODEL_TENSOR.OUTPUT,
++        MODEL_TENSOR.ATTN_NORM,
++        MODEL_TENSOR.ATTN_Q,
++        MODEL_TENSOR.ATTN_K,
++        MODEL_TENSOR.ATTN_V,
++        MODEL_TENSOR.ATTN_OUT,
++        MODEL_TENSOR.ATTN_GATE,
++        MODEL_TENSOR.FFN_UP,
++        MODEL_TENSOR.FFN_DOWN,
++        MODEL_TENSOR.SSM_CONV1D,
++        MODEL_TENSOR.SSM_DT,
++        MODEL_TENSOR.SSM_ALPHA,
++        MODEL_TENSOR.SSM_BETA,
++        MODEL_TENSOR.SSM_NORM,
++        MODEL_TENSOR.SSM_OUT,
++        MODEL_TENSOR.SSM_A,
++        MODEL_TENSOR.LOOP_COND_UP,
++        MODEL_TENSOR.LOOP_COND_DOWN,
++        MODEL_TENSOR.LOOP_ENTRY_NORM,
++        MODEL_TENSOR.LOOP_ENTRY_GAMMA,
++        MODEL_TENSOR.LOOP_ENTRY_BETA,
++        MODEL_TENSOR.LOOP_EXIT_GATE,
++        MODEL_TENSOR.LOOP_INPUT_MIX,
++        MODEL_TENSOR.STATE_UPDATE,
++        MODEL_TENSOR.STATE_ALPHA,
++        MODEL_TENSOR.LOOP_GAMMA,
++        MODEL_TENSOR.LOOP_BETA,
++        MODEL_TENSOR.LOOP_GATE,
++        MODEL_TENSOR.LOOP_ADAPTER_GATE,
++        MODEL_TENSOR.LOOP_ADAPTER_UP,
++        MODEL_TENSOR.LOOP_ADAPTER_DOWN,
++    ],
+     MODEL_ARCH.MMPROJ: [
+         MODEL_TENSOR.V_MMPROJ,
+         MODEL_TENSOR.V_MMPROJ_FC,
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index 41802a31..fb31b702 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -1048,6 +1048,36 @@ class GGUFWriter:
+     def add_token_shift_count(self, count: int) -> None:
+         self.add_uint32(Keys.LLM.TOKEN_SHIFT_COUNT.format(arch=self.arch), count)
+ 
++    def add_input_layer_count(self, value: int) -> None:
++        self.add_uint32(Keys.LLM.INPUT_LAYER_COUNT.format(arch=self.arch), value)
++
++    def add_recurrent_layer_count(self, value: int) -> None:
++        self.add_uint32(Keys.LLM.RECURRENT_LAYER_COUNT.format(arch=self.arch), value)
++
++    def add_output_layer_count(self, value: int) -> None:
++        self.add_uint32(Keys.LLM.OUTPUT_LAYER_COUNT.format(arch=self.arch), value)
++
++    def add_layer_pattern(self, value: str) -> None:
++        self.add_string(Keys.LLM.LAYER_PATTERN.format(arch=self.arch), value)
++
++    def add_recurrent_kv_cache_mode(self, value: str) -> None:
++        self.add_string(Keys.LLM.RECURRENT_KV_CACHE_MODE.format(arch=self.arch), value)
++
++    def add_loop_conditioning_hidden_size(self, value: int) -> None:
++        self.add_uint32(Keys.LLM.LOOP_CONDITIONING_HIDDEN_SIZE.format(arch=self.arch), value)
++
++    def add_loop_conditioning_max_loops(self, value: int) -> None:
++        self.add_uint32(Keys.LLM.LOOP_CONDITIONING_MAX_LOOPS.format(arch=self.arch), value)
++
++    def add_loop_adapter_rank(self, value: int) -> None:
++        self.add_uint32(Keys.LLM.LOOP_ADAPTER_RANK.format(arch=self.arch), value)
++
++    def add_loop_input_mixing(self, value: bool) -> None:
++        self.add_bool(Keys.LLM.LOOP_INPUT_MIXING.format(arch=self.arch), value)
++
++    def add_ssm_householder_count(self, value: int) -> None:
++        self.add_uint32(Keys.SSM.HOUSEHOLDER_COUNT.format(arch=self.arch), value)
++
+     def add_num_loops(self, count: int) -> None:
+         self.add_uint32(Keys.LLM.NUM_LOOPS.format(arch=self.arch), count)
+ 
+diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
+index 4cfd14f4..7888f525 100644
+--- a/gguf-py/gguf/tensor_mapping.py
++++ b/gguf-py/gguf/tensor_mapping.py
+@@ -7,6 +7,15 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
+ 
+ class TensorNameMap:
+     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
++        MODEL_TENSOR.LOOP_COND_UP: ("model.loop_conditioner.mlp.0",),  # dory2
++        MODEL_TENSOR.LOOP_COND_DOWN: ("model.loop_conditioner.mlp.2",),  # dory2
++        MODEL_TENSOR.LOOP_ENTRY_NORM: ("model.loop_seam.entry_norm",),  # dory2
++        MODEL_TENSOR.LOOP_ENTRY_GAMMA: ("model.loop_seam.entry_gamma",),  # dory2
++        MODEL_TENSOR.LOOP_ENTRY_BETA: ("model.loop_seam.entry_beta",),  # dory2
++        MODEL_TENSOR.LOOP_EXIT_GATE: ("model.loop_seam.exit_gate",),  # dory2
++        MODEL_TENSOR.LOOP_INPUT_MIX: ("model.loop_seam.input_mix",),  # dory2
++        MODEL_TENSOR.STATE_UPDATE: ("model.state_update.proj",),  # dory2
++        MODEL_TENSOR.STATE_ALPHA: ("model.state_update.base_alpha_raw",),  # dory2
+         MODEL_TENSOR.LOOP_GATE_0: ("loop_region_gate_1_0",),
+         MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
+         MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
+@@ -257,6 +266,13 @@ class TensorNameMap:
+     }
+ 
+     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
++        MODEL_TENSOR.LOOP_GAMMA: ("model.layers.{bid}.loop_conditioning.gamma_head",),  # dory2
++        MODEL_TENSOR.LOOP_BETA: ("model.layers.{bid}.loop_conditioning.beta_head",),  # dory2
++        MODEL_TENSOR.LOOP_GATE: ("model.layers.{bid}.loop_conditioning.gate_head",),  # dory2
++        MODEL_TENSOR.LOOP_ADAPTER_GATE: ("model.layers.{bid}.loop_conditioning.adapter_gate",),  # dory2
++        MODEL_TENSOR.LOOP_ADAPTER_UP: ("model.layers.{bid}.loop_conditioning.up_proj",),  # dory2
++        MODEL_TENSOR.LOOP_ADAPTER_DOWN: ("model.layers.{bid}.loop_conditioning.down_proj",),  # dory2
++
+         # Attention norm
+         MODEL_TENSOR.ATTN_NORM: (
+             "layers.{bid}.mixer_connection.norm",                   # metis16
+@@ -339,6 +355,7 @@ class TensorNameMap:
+ 
+         # Attention query
+         MODEL_TENSOR.ATTN_Q: (
++            "model.layers.{bid}.mixer.q_proj",                           # dory2
+             "model.layers.{bid}.self_attn.q_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
+             "model.layers.{bid}.attention.q_proj",                       # bailingmoe3
+             "layers.{bid}.self_attn.q_proj",                             # embeddinggemma
+@@ -362,6 +379,7 @@ class TensorNameMap:
+ 
+         # Attention key
+         MODEL_TENSOR.ATTN_K: (
++            "model.layers.{bid}.mixer.k_proj",                         # dory2
+             "model.layers.{bid}.self_attn.k_proj",                     # llama-hf nemotron olmoe olmo2 phimoe
+             "model.layers.{bid}.attention.k_proj",                     # bailingmoe3
+             "layers.{bid}.self_attn.k_proj",                           # embeddinggemma
+@@ -386,6 +404,7 @@ class TensorNameMap:
+ 
+         # Attention value
+         MODEL_TENSOR.ATTN_V: (
++            "model.layers.{bid}.mixer.v_proj",                           # dory2
+             "model.layers.{bid}.self_attn.v_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
+             "model.layers.{bid}.attention.v_proj",                       # bailingmoe3
+             "layers.{bid}.self_attn.v_proj",                             # embeddinggemma
+@@ -409,6 +428,7 @@ class TensorNameMap:
+ 
+         # Attention output
+         MODEL_TENSOR.ATTN_OUT: (
++            "model.layers.{bid}.mixer.o_proj",                              # dory2
+             "model.lilicorr.layers.{bid}.attn.out_proj",                    # lilicorr
+             "gpt_neox.layers.{bid}.attention.dense",                        # gptneox
+             "transformer.h.{bid}.attn.c_proj",                              # gpt2 refact qwen jais
+@@ -490,6 +510,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.ATTN_GATE: (
++            "model.layers.{bid}.mixer.z_proj",        # dory2
+             "model.layers.{bid}.self_attn.gate_proj", # afmoe muse-glimmer
+             "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
+             "layers.{bid}.linear_attn.in_proj_z",        # qwen3.5 text
+@@ -758,6 +779,7 @@ class TensorNameMap:
+ 
+         # Feed-forward up
+         MODEL_TENSOR.FFN_UP: (
++            "model.layers.{bid}.mixer.up_proj",                       # dory2
+             "model.lilicorr.layers.{bid}.mlp.up_proj",                # lilicorr
+             "model.lilicorr.feature_mlp.{bid}.up_proj",               # lilicorr
+             "gpt_neox.layers.{bid}.mlp.dense_h_to_4h",                # gptneox
+@@ -1008,6 +1030,7 @@ class TensorNameMap:
+ 
+         # Feed-forward down
+         MODEL_TENSOR.FFN_DOWN: (
++            "model.layers.{bid}.mixer.down_proj",                     # dory2
+             "model.lilicorr.layers.{bid}.mlp.down_proj",              # lilicorr
+             "model.lilicorr.feature_mlp.{bid}.down_proj",             # lilicorr
+             "gpt_neox.layers.{bid}.mlp.dense_4h_to_h",                # gptneox
+@@ -1223,6 +1246,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.SSM_CONV1D: (
++            "model.layers.{bid}.mixer.conv1d",         # dory2
+             "model.layers.{bid}.conv1d",               # mamba-hf
+             "backbone.layers.{bid}.mixer.conv1d",      # mamba
+             "model.layers.{bid}.mamba.conv1d",         # jamba falcon-h1 granite-hybrid
+@@ -1240,6 +1264,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.SSM_DT: (
++            "model.layers.{bid}.mixer.dt_bias",         # dory2
+             "layers.{bid}.mixer.impl.mixer.dt_bias",    # metis16
+             "model.layers.{bid}.dt_proj",               # mamba-hf
+             "backbone.layers.{bid}.mixer.dt_proj",      # mamba
+@@ -1258,6 +1283,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.SSM_A: (
++            "model.layers.{bid}.mixer.A_log",         # dory2
+             "layers.{bid}.mixer.impl.mixer.A_log",    # metis16
+             "model.layers.{bid}.A_log",               # mamba-hf
+             "backbone.layers.{bid}.mixer.A_log",      # mamba
+@@ -1290,6 +1316,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.SSM_NORM: (
++            "model.layers.{bid}.mixer.norm",        # dory2
+             "layers.{bid}.mixer.impl.mixer.norm",   # metis16
+             "model.layers.{bid}.mamba.norm",        # falcon-h1 granite-hybrid
+             "model.layers.{bid}.linear_attn.norm",  # qwen3next
+@@ -1300,6 +1327,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.SSM_OUT: (
++            "model.layers.{bid}.mixer.out_proj",         # dory2
+             "model.layers.{bid}.out_proj",               # mamba-hf
+             "backbone.layers.{bid}.mixer.out_proj",      # mamba
+             "model.layers.{bid}.mamba.out_proj",         # jamba falcon-h1 granite-hybrid
+@@ -1310,6 +1338,7 @@ class TensorNameMap:
+         ),
+ 
+         MODEL_TENSOR.SSM_ALPHA: (
++            "model.layers.{bid}.mixer.a_proj",           # dory2
+             "model.layers.{bid}.linear_attn.in_proj_a",  # qwen3.5
+             "layers.{bid}.linear_attn.in_proj_a",        # qwen3.5 text
+         ),
+@@ -1338,6 +1367,7 @@ class TensorNameMap:
+             "model.layers.{bid}.self_attn.f_b_proj",
+         ),
+         MODEL_TENSOR.SSM_BETA: (
++            "model.layers.{bid}.mixer.b_proj",           # dory2
+             "model.layers.{bid}.linear_attn.in_proj_b",  # qwen3.5
+             "layers.{bid}.linear_attn.in_proj_b",        # qwen3.5 text
+             "model.layers.{bid}.self_attn.b_proj",       # Kimi Linear
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index ec970be6..1e0c3805 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -200,6 +200,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_INKLING2,         "inkling2"         },
+     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
+     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
++    { LLM_ARCH_DORY2,            "dory2"            },
+     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
+ };
+ 
+@@ -296,6 +297,16 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_TOKEN_SHIFT_COUNT,                 "%s.token_shift_count"                 },
+     { LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         "%s.interleave_moe_layer_step"         },
+     { LLM_KV_FULL_ATTENTION_INTERVAL,           "%s.full_attention_interval"           },
++    { LLM_KV_INPUT_LAYER_COUNT,                 "%s.input_layer_count"                 },
++    { LLM_KV_RECURRENT_LAYER_COUNT,             "%s.recurrent_layer_count"             },
++    { LLM_KV_OUTPUT_LAYER_COUNT,                "%s.output_layer_count"                },
++    { LLM_KV_LAYER_PATTERN,                     "%s.layer_pattern"                     },
++    { LLM_KV_RECURRENT_KV_CACHE_MODE,           "%s.recurrent_kv_cache_mode"           },
++    { LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE,     "%s.loop_conditioning.hidden_size"     },
++    { LLM_KV_LOOP_CONDITIONING_MAX_LOOPS,       "%s.loop_conditioning.max_loops"       },
++    { LLM_KV_LOOP_ADAPTER_RANK,                 "%s.loop_adapter_rank"                 },
++    { LLM_KV_LOOP_INPUT_MIXING,                 "%s.loop_input_mixing"                 },
++    { LLM_KV_SSM_HOUSEHOLDER_COUNT,             "%s.ssm.householder_count"             },
+     { LLM_KV_NUM_LOOPS,                         "%s.num_loops"                         },
+     { LLM_KV_SKIP_LOOP_FINAL_NORM,              "%s.skip_loop_final_norm"              },
+     { LLM_KV_HRM_LAYERS_PER_STACK,              "%s.hrm.layers_per_stack"              },
+@@ -713,6 +724,21 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DECISION_QUERY_MLP,                     "decision.query_mlp" },
+     { LLM_TENSOR_ENC_OUTPUT_NORM,                        "enc.output_norm" },
+     { LLM_TENSOR_FFN_GATE_INP_SHEXP,                     "blk.%d.ffn_gate_inp_shexp" },
++    { LLM_TENSOR_LOOP_COND_UP,                           "loop_cond_up" },
++    { LLM_TENSOR_LOOP_COND_DOWN,                         "loop_cond_down" },
++    { LLM_TENSOR_LOOP_ENTRY_NORM,                        "loop_entry_norm" },
++    { LLM_TENSOR_LOOP_ENTRY_GAMMA,                       "loop_entry_gamma" },
++    { LLM_TENSOR_LOOP_ENTRY_BETA,                        "loop_entry_beta" },
++    { LLM_TENSOR_LOOP_EXIT_GATE,                         "loop_exit_gate" },
++    { LLM_TENSOR_LOOP_INPUT_MIX,                         "loop_input_mix" },
++    { LLM_TENSOR_STATE_UPDATE,                           "state_update" },
++    { LLM_TENSOR_STATE_ALPHA,                            "state_alpha" },
++    { LLM_TENSOR_LOOP_GAMMA,                             "blk.%d.loop_gamma" },
++    { LLM_TENSOR_LOOP_BETA,                              "blk.%d.loop_beta" },
++    { LLM_TENSOR_LOOP_GATE,                              "blk.%d.loop_gate" },
++    { LLM_TENSOR_LOOP_ADAPTER_GATE,                      "blk.%d.loop_adapter_gate" },
++    { LLM_TENSOR_LOOP_ADAPTER_UP,                        "blk.%d.loop_adapter_up" },
++    { LLM_TENSOR_LOOP_ADAPTER_DOWN,                      "blk.%d.loop_adapter_down" },
+     { LLM_TENSOR_SSM_A_NOSCAN,                           "blk.%d.ssm_a" },
+     { LLM_TENSOR_SSM_CONV1D,                             "blk.%d.ssm_conv1d" },
+     { LLM_TENSOR_SSM_DT,                                 "blk.%d.ssm_dt" },
+@@ -1193,6 +1219,21 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FFN_ACT,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_DIV}},
+     {LLM_TENSOR_SSM_CONV1D,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
+     {LLM_TENSOR_SSM_A,                      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_SCAN}},
++    {LLM_TENSOR_LOOP_COND_UP,               {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_COND_DOWN,             {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_ENTRY_NORM,            {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
++    {LLM_TENSOR_LOOP_ENTRY_GAMMA,           {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_ENTRY_BETA,            {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_EXIT_GATE,             {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_INPUT_MIX,             {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_STATE_UPDATE,               {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_STATE_ALPHA,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
++    {LLM_TENSOR_LOOP_GAMMA,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_BETA,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_GATE,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_ADAPTER_GATE,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_ADAPTER_UP,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_ADAPTER_DOWN,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_SSM_A_NOSCAN,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}}, // a version of SSM_A used for MUL instead of SSM_SCAN
+     {LLM_TENSOR_SSM_DT_NORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_SSM_B_NORM,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+@@ -1568,6 +1609,7 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
+ 
+ bool llm_arch_is_hybrid(const llm_arch & arch) {
+     switch (arch) {
++        case LLM_ARCH_DORY2:
+         case LLM_ARCH_JAMBA:
+         case LLM_ARCH_FALCON_H1:
+         case LLM_ARCH_PLAMO2:
+@@ -1665,6 +1707,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+ 
+ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+     switch (arch) {
++        case LLM_ARCH_DORY2:
+         case LLM_ARCH_QUARK:  // the value residual mixes all KV heads of layer 0 into the values of every layer
+         case LLM_ARCH_APERTUS:
+         case LLM_ARCH_CLOVER_MOE:
+@@ -1750,6 +1793,7 @@ bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
+ 
+ bool llama_arch_supports_save(llm_arch arch) {
+     switch (arch) {
++        case LLM_ARCH_DORY2:
+         case LLM_ARCH_SENSENOVA_U1:
+         case LLM_ARCH_GEMMA3N:
+         case LLM_ARCH_BITNET:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index a6eaa8a8..88e4e82a 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -204,6 +204,7 @@ enum llm_arch {
+     LLM_ARCH_INKLING2,
+     LLM_ARCH_INKLING2_LOOP,
+     LLM_ARCH_DOMYN_EDGE,
++    LLM_ARCH_DORY2,
+     LLM_ARCH_UNKNOWN,
+ };
+ 
+@@ -300,6 +301,16 @@ enum llm_kv {
+     LLM_KV_TOKEN_SHIFT_COUNT,
+     LLM_KV_INTERLEAVE_MOE_LAYER_STEP,
+     LLM_KV_FULL_ATTENTION_INTERVAL,
++    LLM_KV_INPUT_LAYER_COUNT,
++    LLM_KV_RECURRENT_LAYER_COUNT,
++    LLM_KV_OUTPUT_LAYER_COUNT,
++    LLM_KV_LAYER_PATTERN,
++    LLM_KV_RECURRENT_KV_CACHE_MODE,
++    LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE,
++    LLM_KV_LOOP_CONDITIONING_MAX_LOOPS,
++    LLM_KV_LOOP_ADAPTER_RANK,
++    LLM_KV_LOOP_INPUT_MIXING,
++    LLM_KV_SSM_HOUSEHOLDER_COUNT,
+     LLM_KV_NUM_LOOPS,
+     LLM_KV_SKIP_LOOP_FINAL_NORM,
+     LLM_KV_HRM_LAYERS_PER_STACK,
+@@ -728,6 +739,21 @@ enum llm_tensor {
+     LLM_TENSOR_SSM_DT,
+     LLM_TENSOR_SSM_DT_NORM,
+     LLM_TENSOR_SSM_A,
++    LLM_TENSOR_LOOP_COND_UP,
++    LLM_TENSOR_LOOP_COND_DOWN,
++    LLM_TENSOR_LOOP_ENTRY_NORM,
++    LLM_TENSOR_LOOP_ENTRY_GAMMA,
++    LLM_TENSOR_LOOP_ENTRY_BETA,
++    LLM_TENSOR_LOOP_EXIT_GATE,
++    LLM_TENSOR_LOOP_INPUT_MIX,
++    LLM_TENSOR_STATE_UPDATE,
++    LLM_TENSOR_STATE_ALPHA,
++    LLM_TENSOR_LOOP_GAMMA,
++    LLM_TENSOR_LOOP_BETA,
++    LLM_TENSOR_LOOP_GATE,
++    LLM_TENSOR_LOOP_ADAPTER_GATE,
++    LLM_TENSOR_LOOP_ADAPTER_UP,
++    LLM_TENSOR_LOOP_ADAPTER_DOWN,
+     LLM_TENSOR_SSM_A_NOSCAN,        // qwen3next special case with MUL instead of SSM_SCAN
+     LLM_TENSOR_SSM_B_NORM,
+     LLM_TENSOR_SSM_C_NORM,
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+index e4337486..532a57fb 100644
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -278,7 +278,7 @@ uint32_t llama_hparams::n_embd_s() const {
+     }
+ 
+     if (ssm_householder_count) {
+-        return ssm_d_state * ssm_d_state * ssm_n_group;
++        return ssm_d_state * (ssm_state_width ? ssm_state_width : ssm_d_state * ssm_n_group);
+     }
+ 
+     // corresponds to Mamba's ssm_states size
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index fcaef3fe..98f3bb43 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -216,6 +216,7 @@ struct llama_hparams {
+     uint32_t ssm_dt_rank = 0;
+     uint32_t ssm_n_group = 0;
+     uint32_t ssm_householder_count = 0;
++    uint32_t ssm_state_width = 0; // total value width for rectangular recurrent states
+     float    ssm_decay_min = 0.0f;
+     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 2ad84fe1..ddfcd1e1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -41,6 +41,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+     switch (arch) {
+         case LLM_ARCH_CLIP:
+             return new llama_model_clip(params);
++        case LLM_ARCH_DORY2:
++            return new llama_model_dory2(params);
+         case LLM_ARCH_LLAMA:
+             return new llama_model_llama(params);
+         case LLM_ARCH_LLAMA4:
+@@ -2019,10 +2021,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         // call the per-model loading function
+         load_arch_tensors(ml);
+ 
+-        for (int i = 0; i < n_layer_all; ++i) {
+-            auto & layer = layers[i];
++        std::vector<int> first(n_layer_all, -1);
++        for (int il = 0; il < int(hparams.n_layer_all - layer_reuse.size()); ++il) {
++            auto & layer = layers[il];
++            const int i = layer_to_physical(il);
++            if (first[i] >= 0) {
++                layer = layers[first[i]];
++                continue;
++            }
++            first[i] = il;
+ 
+-            if (hparams.has_kv(i)) {
++            if (hparams.has_kv(il)) {
+                 layer.k_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_K, "k_scale", i), {1}, TENSOR_NOT_REQUIRED);
+                 layer.v_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_V, "v_scale", i), {1}, TENSOR_NOT_REQUIRED);
+ 
+@@ -2956,7 +2965,7 @@ void llama_model::print_info() const {
+ }
+ 
+ ggml_backend_dev_t llama_model::dev_layer(int il) const {
+-    return pimpl->dev_layer.at(il).dev;
++    return pimpl->dev_layer.at(layer_to_physical(il)).dev;
+ }
+ 
+ ggml_backend_dev_t llama_model::dev_output() const {
+@@ -3005,7 +3014,7 @@ static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, con
+ 
+ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+     return ::select_buft(
+-            *pimpl->dev_layer.at(il).buft_list,
++            *pimpl->dev_layer.at(layer_to_physical(il)).buft_list,
+             [&](ggml_context * ctx) {
+                 ggml_tensor * cur = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
+                 ggml_tensor * layer_dir = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
+@@ -3364,11 +3373,11 @@ int32_t llama_model_n_embd_nextn(const llama_model * model) {
+ }
+ 
+ int32_t llama_model_n_layer(const llama_model * model) {
+-    return model->hparams.n_layer();
++    return model->n_layer_physical() - model->hparams.n_layer_nextn;
+ }
+ 
+ uint32_t llama_model_n_layer_offload(const llama_model * model) {
+-    return model->hparams.n_layer_all - model->layer_reuse.size();
++    return model->n_layer_physical() - model->layer_reuse.size();
+ }
+ 
+ int32_t llama_model_n_layer_nextn(const llama_model * model) {
+@@ -3448,6 +3457,7 @@ std::vector<float> llama_model_decision_calibration(const struct llama_model * m
+ llama_rope_type llama_model_rope_type(const llama_model * model) {
+     switch (model->arch) {
+         // these models do not use RoPE
++        case LLM_ARCH_DORY2:
+         case LLM_ARCH_CLIP:
+         case LLM_ARCH_GPT2:
+         case LLM_ARCH_GPTJ:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index ec15ae71..14f3e8cf 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1049,6 +1049,8 @@ struct llama_model {
+     const float * tensor_split() const;
+ 
+     uint32_t n_gpu_layers() const;
++    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
++    virtual int layer_to_physical(int il) const { return il; }
+     llama_split_mode split_mode() const;
+     llama_load_mode  load_mode()  const;
+     bool no_alloc() const;
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 1d37a188..89fa83ca 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -20,19 +20,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
+     const int64_t S_v = v->ne[0];
+     const int64_t H_v = v->ne[1];
+ 
+-    GGML_ASSERT(S_k == S_v);
+     GGML_ASSERT(H_v % H_k == 0);
+ 
+     GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H_k && q->ne[2] == n_tokens && q->ne[3] == n_seqs);
+     GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H_k && k->ne[2] == n_tokens && k->ne[3] == n_seqs);
+     GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H_v && v->ne[2] == n_tokens && v->ne[3] == n_seqs);
+ 
+-    GGML_ASSERT(g->ne[0] == 1   || g->ne[0] == S_v);
++    GGML_ASSERT(g->ne[0] == 1   || g->ne[0] == S_k);
+     GGML_ASSERT(                   g->ne[1] == H_v && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
+     GGML_ASSERT(b->ne[0] == 1   && b->ne[1] == H_v && b->ne[2] == n_tokens && b->ne[3] == n_seqs);
+-    GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
++    GGML_ASSERT(s->ne[0] == S_k && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
+ 
+-    // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
++    // output carries the final state. state s is 4D [S_k, S_v, H_v, n_seqs].
+     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+     ggml_tensor * output = ggml_view_4d(ctx0, result,
+             S_v, H_v, n_tokens, n_seqs,
+@@ -41,10 +40,10 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
+             ggml_row_size(result->type, S_v * H_v * n_tokens), 0);
+ 
+     ggml_tensor * new_state = ggml_view_4d(ctx0, result,
+-            S_v, S_v, H_v, n_seqs,
+-            ggml_row_size(result->type, S_v),
+-            ggml_row_size(result->type, S_v * S_v),
+-            ggml_row_size(result->type, S_v * S_v * H_v),
++            S_k, S_v, H_v, n_seqs,
++            ggml_row_size(result->type, S_k),
++            ggml_row_size(result->type, S_k * S_v),
++            ggml_row_size(result->type, S_k * S_v * H_v),
+             ggml_row_size(result->type, S_v * H_v * n_tokens * n_seqs));
+ 
+     return {output, new_state};
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+new file mode 100644
+index 00000000..29688043
+--- /dev/null
++++ b/src/models/dory2.cpp
+@@ -0,0 +1,348 @@
++#include "models.h"
++#include "llama-memory-recurrent.h"
++
++#include <cstdlib>
++#include <limits>
++#include <stdexcept>
++
++void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
++    ml.get_key(LLM_KV_RECURRENT_LAYER_COUNT, n_recurrent);
++    ml.get_key(LLM_KV_OUTPUT_LAYER_COUNT, n_output);
++    ml.get_key(LLM_KV_NUM_LOOPS, n_loops);
++    ml.get_key(LLM_KV_LAYER_PATTERN, pattern);
++    ml.get_key(LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE, n_cond);
++    ml.get_key(LLM_KV_LOOP_CONDITIONING_MAX_LOOPS, max_loops);
++    ml.get_key(LLM_KV_LOOP_ADAPTER_RANK, adapter_rank);
++    ml.get_key(LLM_KV_LOOP_INPUT_MIXING, input_mixing);
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++    ml.get_key(LLM_KV_SSM_CONV_KERNEL, hparams.ssm_d_conv);
++    ml.get_key(LLM_KV_SSM_INNER_SIZE, hparams.ssm_d_inner);
++    ml.get_key(LLM_KV_SSM_STATE_SIZE, hparams.ssm_d_state);
++    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
++    ml.get_key(LLM_KV_SSM_GROUP_COUNT, hparams.ssm_n_group);
++    ml.get_key(LLM_KV_SSM_HOUSEHOLDER_COUNT, hparams.ssm_householder_count);
++    std::string cache_mode;
++    ml.get_key(LLM_KV_RECURRENT_KV_CACHE_MODE, cache_mode);
++    if (cache_mode != "per_loop" && cache_mode != "last_loop") {
++        throw std::runtime_error("Dory 2.0 recurrent_kv_cache_mode must be per_loop or last_loop");
++    }
++
++    const uint64_t n_physical = uint64_t(n_input) + n_recurrent + n_output;
++    const uint64_t n_virtual = uint64_t(n_input) + uint64_t(n_recurrent)*n_loops + n_output;
++    if (!n_recurrent || !n_loops || !max_loops || n_virtual > LLAMA_MAX_LAYERS ||
++            n_physical != hparams.n_layer_all || pattern.size() != n_physical ||
++            pattern.find_first_not_of("M*-") != std::string::npos ||
++            !n_cond || n_cond % 2 || n_cond > hparams.n_embd || adapter_rank > hparams.n_embd) {
++        throw std::runtime_error("invalid Dory 2.0 recurrence metadata");
++    }
++    const uint32_t nh = hparams.n_head(0);
++    const uint32_t nk = hparams.n_head_kv(0);
++    const uint32_t nf = hparams.n_ff(0);
++    const uint32_t hv = hparams.ssm_dt_rank;
++    const uint32_t hk = hparams.ssm_n_group;
++    const uint32_t sk = hparams.ssm_d_state;
++    const uint32_t inner = hparams.ssm_d_inner;
++    const uint32_t m = hparams.ssm_householder_count;
++    if (!nh || !nk || nh % nk || !nf || !hparams.n_embd_head_k() ||
++            hparams.n_embd_head_k() != hparams.n_embd_head_v() || !hv || !hk || hv % hk ||
++            !inner || inner % hv || !sk || !m || m > 16 || hparams.ssm_d_conv < 2 ||
++            !(hparams.f_norm_rms_eps > 0 && std::isfinite(hparams.f_norm_rms_eps))) {
++        throw std::runtime_error("invalid Dory 2.0 attention dimensions");
++    }
++    const uint64_t conv_dim = uint64_t(m)*inner + uint64_t(m + 1)*hk*sk;
++    if (conv_dim > std::numeric_limits<uint32_t>::max() / (hparams.ssm_d_conv - 1) ||
++            uint64_t(sk)*inner > std::numeric_limits<uint32_t>::max()) {
++        throw std::runtime_error("Dory 2.0 recurrent state dimensions overflow");
++    }
++
++    for (uint32_t i = 0; i < n_input; ++i) {
++        physical.push_back(i);
++    }
++    for (uint32_t k = 0; k < n_loops; ++k) {
++        for (uint32_t i = 0; i < n_recurrent; ++i) {
++            physical.push_back(n_input + i);
++        }
++    }
++    for (uint32_t i = 0; i < n_output; ++i) {
++        physical.push_back(n_input + n_recurrent + i);
++    }
++    hparams.n_layer_all = n_virtual;
++    for (uint32_t il = 0; il < n_virtual; ++il) {
++        const uint32_t p = physical[il];
++        const char kind = pattern[p];
++        const bool recurrent_attn = kind == '*' && p >= n_input && p < n_input + n_recurrent;
++        // Only attention KV is shared across loops; GDP and convolution states remain per-loop.
++        cache_layer.push_back(recurrent_attn && cache_mode == "last_loop" ? p : il);
++        hparams.n_head_arr[il] = nh;
++        hparams.n_head_kv_arr[il] = kind == '*' ? nk : 0;
++        hparams.n_ff_arr[il] = kind == '-' ? nf : 0;
++        hparams.is_recr_impl[il] = kind == 'M';
++    }
++    hparams.ssm_state_width = inner;
++    type = LLM_TYPE_4B;
++}
++
++llama_model::memory_layers llama_model_dory2::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
++    memory_layers res;
++    res.attn = [this](uint32_t il) { return cache_layer[il] == il && !hparams.is_recr(il) && hparams.n_ff(il) == 0; };
++    res.recr = [this](uint32_t il) { return hparams.is_recr(il); };
++    return res;
++}
++
++void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
++    if (!output) {
++        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
++    }
++
++    const auto load_linear = [&](linear & l, llm_tensor role, int64_t in, int64_t out, int p = -1) {
++        l.weight = create_tensor(tn(role, "weight", p), {in, out}, 0);
++        l.bias = create_tensor(tn(role, "bias", p), {out}, 0);
++    };
++    load_linear(cond_up, LLM_TENSOR_LOOP_COND_UP, 2*n_cond, n_cond);
++    load_linear(cond_down, LLM_TENSOR_LOOP_COND_DOWN, n_cond, n_cond);
++    load_linear(entry_gamma, LLM_TENSOR_LOOP_ENTRY_GAMMA, n_cond, n_embd);
++    load_linear(entry_beta, LLM_TENSOR_LOOP_ENTRY_BETA, n_cond, n_embd);
++    load_linear(exit_gate, LLM_TENSOR_LOOP_EXIT_GATE, n_cond, n_embd);
++    if (input_mixing) {
++        load_linear(input_mix, LLM_TENSOR_LOOP_INPUT_MIX, n_cond, n_embd);
++    }
++    load_linear(state_update, LLM_TENSOR_STATE_UPDATE, n_embd, n_embd);
++    entry_norm = create_tensor(tn(LLM_TENSOR_LOOP_ENTRY_NORM, "weight"), {n_embd}, 0);
++    state_alpha = create_tensor(tn(LLM_TENSOR_STATE_ALPHA, "weight"), {n_embd}, 0);
++
++    const int64_t hv = hparams.ssm_dt_rank;
++    const int64_t key_dim = int64_t(hparams.ssm_n_group)*hparams.ssm_d_state;
++    const int64_t value_dim = hparams.ssm_d_inner;
++    const int64_t m = hparams.ssm_householder_count;
++    const int64_t conv_dim = m*value_dim + (m + 1)*key_dim;
++    cond.resize(n_layer);
++    std::vector<int> first(pattern.size(), -1);
++    for (int il = 0; il < n_layer; ++il) {
++        const int p = physical[il];
++        if (first[p] >= 0) {
++            layers[il] = layers[first[p]];
++            cond[il] = cond[first[p]];
++            continue;
++        }
++        first[p] = il;
++        auto & l = layers[il];
++        auto & c = cond[il];
++        l.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", p), {n_embd}, 0);
++        if (p >= (int) n_input) {
++            load_linear(c.gamma, LLM_TENSOR_LOOP_GAMMA, n_cond, n_embd, p);
++            load_linear(c.beta, LLM_TENSOR_LOOP_BETA, n_cond, n_embd, p);
++            load_linear(c.gate, LLM_TENSOR_LOOP_GATE, n_cond, n_embd, p);
++            if (adapter_rank) {
++                load_linear(c.adapter_gate, LLM_TENSOR_LOOP_ADAPTER_GATE, n_cond, adapter_rank, p);
++                c.adapter_up = create_tensor(tn(LLM_TENSOR_LOOP_ADAPTER_UP, "weight", p), {adapter_rank, n_embd}, 0);
++                c.adapter_down = create_tensor(tn(LLM_TENSOR_LOOP_ADAPTER_DOWN, "weight", p), {n_embd, adapter_rank}, 0);
++            }
++        }
++        if (pattern[p] == '-') {
++            l.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", p), {n_embd, hparams.n_ff(il)}, 0);
++            l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", p), {hparams.n_ff(il), n_embd}, 0);
++        } else if (pattern[p] == '*') {
++            create_tensor_qkv(l, p, n_embd, n_head*n_embd_head_k, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
++            l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", p), {n_head*n_embd_head_k, n_embd}, 0);
++        } else {
++            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", p), {n_embd, key_dim}, 0);
++            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", p), {n_embd, m*key_dim}, 0);
++            l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", p), {n_embd, m*value_dim}, 0);
++            l.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", p), {n_embd, value_dim}, 0);
++            l.ssm_alpha = create_tensor(tn(LLM_TENSOR_SSM_ALPHA, "weight", p), {n_embd, hv}, 0);
++            l.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", p), {n_embd, m*hv}, 0);
++            l.ssm_a = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, p), {hv}, 0);
++            l.ssm_dt = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", p), {hv}, 0);
++            l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", p), {hparams.ssm_d_conv, conv_dim}, 0);
++            l.ssm_norm = create_tensor(tn(LLM_TENSOR_SSM_NORM, "weight", p), {value_dim}, 0);
++            l.ssm_out = create_tensor(tn(LLM_TENSOR_SSM_OUT, "weight", p), {value_dim, n_embd}, 0);
++        }
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_dory2::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(*this, params);
++}
++
++ggml_tensor * llama_model_dory2::graph::build_linear(const linear & layer, ggml_tensor * cur) {
++    return ggml_add(ctx0, build_lora_mm(layer.weight, cur), layer.bias);
++}
++
++ggml_tensor * llama_model_dory2::graph::build_condition(float progress, float budget) {
++    const int half = model.n_cond / 2;
++    auto * freq = ggml_exp(ctx0, ggml_scale(ctx0, ggml_arange(ctx0, 0, half, 1), -logf(100.0f)/half));
++    const auto embed = [&](float value) {
++        auto * args = ggml_scale(ctx0, freq, 100.0f*value);
++        return ggml_concat(ctx0, ggml_cos(ctx0, args), ggml_sin(ctx0, args), 0);
++    };
++    auto * cur = ggml_concat(ctx0, embed(progress), embed(budget), 0);
++    cur = build_linear(model.cond_up, cur);
++    return build_linear(model.cond_down, ggml_silu(ctx0, cur));
++}
++
++llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph_params & params) :
++    llm_build_delta_net_base(params), model(model) {
++    auto * cur = build_inp_embd(model.tok_embd);
++    auto * out_ids = build_inp_out_ids();
++    auto * inp = build_inp_mem_hybrid();
++    const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
++    std::vector<ggml_tensor *> conditions;
++    for (uint32_t k = 0; k < model.n_loops; ++k) {
++        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
++    }
++    auto * alpha = ggml_softplus(ctx0, model.state_alpha);
++    int il = 0;
++    for (uint32_t i = 0; i < model.n_input; ++i) {
++        cur = build_layer(inp, cur, nullptr, il++);
++    }
++    auto * input_h = cur;
++    auto * state = cur;
++    for (uint32_t k = 0; k < model.n_loops; ++k) {
++        auto * c = conditions[k];
++        auto * loop_input = ggml_add(ctx0, state, input_h);
++        cur = loop_input;
++        if (k > 0) {
++            auto * scale = ggml_scale_bias(ctx0, build_linear(model.entry_gamma, c), 1.0f, 1.0f);
++            cur = build_norm(cur, model.entry_norm, nullptr, LLM_NORM_RMS, il);
++            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(model.entry_beta, c));
++            if (model.input_mixing) {
++                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, input_h, build_linear(model.input_mix, c)));
++            }
++        }
++        for (uint32_t i = 0; i < model.n_recurrent; ++i) {
++            cur = build_layer(inp, cur, c, il++);
++        }
++        auto * beta = ggml_mul(ctx0, ggml_sigmoid(ctx0, build_linear(model.state_update, loop_input)), alpha);
++        auto * new_state = ggml_add(ctx0, state, ggml_mul(ctx0, beta, ggml_sub(ctx0, cur, state)));
++        auto * gate = ggml_scale_bias(ctx0, build_linear(model.exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f);
++        state = ggml_add(ctx0, state, ggml_mul(ctx0, ggml_sub(ctx0, new_state, state), gate));
++    }
++    cur = state;
++    for (uint32_t i = 0; i < model.n_output; ++i) {
++        cur = build_layer(inp, cur, conditions.back(), il++);
++    }
++    if (out_ids) {
++        cur = ggml_get_rows(ctx0, cur, out_ids);
++    }
++    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++    res->t_embd = cur;
++    cb(cur, "result_norm", -1);
++    res->t_logits = build_lora_mm(model.output, cur);
++    cb(res->t_logits, "result_output", -1);
++}
++
++ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il) {
++    const auto & l = model.layers[il];
++    const auto & c = model.cond[il];
++    auto * residual = cur;
++    cur = build_norm(cur, l.attn_norm, nullptr, LLM_NORM_RMS, il);
++    ggml_tensor * gate = nullptr;
++    if (condition) {
++        auto * scale = ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
++        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(c.beta, condition));
++        gate = ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
++        if (c.adapter_down) {
++            auto * adapter = build_lora_mm(c.adapter_down, cur);
++            adapter = ggml_mul(ctx0, adapter, build_linear(c.adapter_gate, condition));
++            cur = ggml_add(ctx0, cur, build_lora_mm(c.adapter_up, adapter));
++        }
++    }
++    switch (model.pattern[model.physical[il]]) {
++        case '-':
++            cur = build_lora_mm(l.ffn_down, ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur))));
++            break;
++        case '*': {
++            auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(), hparams.n_head(il), hparams.n_head_kv(il), il);
++            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hparams.n_embd_head_k()), model.cache_layer[il]);
++        } break;
++        case 'M':
++            cur = build_gdp(inp->get_recr(), cur, il);
++            break;
++    }
++    if (gate) {
++        cur = ggml_mul(ctx0, cur, gate);
++    }
++    cur = ggml_add(ctx0, residual, cur);
++    cb(cur, "l_out", il);
++    return cur;
++}
++
++ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il) {
++    const auto & l = model.layers[il];
++    const int64_t sk = hparams.ssm_d_state;
++    const int64_t hk = hparams.ssm_n_group;
++    const int64_t hv = hparams.ssm_dt_rank;
++    const int64_t sv = hparams.ssm_d_inner / hv;
++    const int64_t m = hparams.ssm_householder_count;
++    const int64_t nt = ubatch.n_seq_tokens;
++    const int64_t ns = ubatch.n_seqs;
++    const int64_t kd = sk*hk;
++    const int64_t vd = sv*hv;
++    const int64_t cd = m*vd + (m + 1)*kd;
++    GGML_ASSERT(ubatch.equal_seqs() && nt*ns == n_tokens);
++
++    auto * q = build_lora_mm(l.wq, cur);
++    auto * k = build_lora_mm(l.wk, cur);
++    auto * v = build_lora_mm(l.wv, cur);
++    auto * z = build_lora_mm(l.wqkv_gate, cur);
++    auto * mixed = ggml_concat(ctx0, ggml_concat(ctx0, v, k, 0), q, 0);
++    mixed = ggml_reshape_3d(ctx0, mixed, cd, nt, ns);
++    auto * conv_all = inp->mctx->get_r_l(il);
++    auto * state_all = inp->mctx->get_s_l(il);
++    auto * conv = build_conv_state(inp, conv_all, mixed, hparams.ssm_d_conv, cd, il);
++    conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
++
++    const auto section = [&](int64_t dim, int64_t count, int64_t offset) {
++        return ggml_cont(ctx0, ggml_view_4d(ctx0, conv, dim, count, nt, ns,
++                dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv)));
++    };
++    v = ggml_reshape_4d(ctx0, section(vd, m, 0), sv, hv, m*nt, ns);
++    k = ggml_reshape_4d(ctx0, section(kd, m, m*vd), sk, hk, m*nt, ns);
++    q = ggml_reshape_4d(ctx0, section(kd, 1, m*(vd + kd)), sk, hk, nt, ns);
++    k = build_gdn_l2_norm(ctx0, k, 1e-6f);
++    q = build_gdn_l2_norm(ctx0, q, 1e-6f);
++    q = ggml_reshape_4d(ctx0, q, kd, 1, nt, ns);
++    q = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, q, kd, m, nt, ns), sk, hk, m*nt, ns);
++    const auto repeat_heads = [&](ggml_tensor * x) {
++        x = ggml_reshape_4d(ctx0, x, sk, 1, hk, m*nt*ns);
++        return ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, x, sk, hv/hk, hk, m*nt*ns), sk, hv, m*nt, ns);
++    };
++    q = repeat_heads(q);
++    k = repeat_heads(k);
++
++    auto * a = ggml_add(ctx0, build_lora_mm(l.ssm_alpha, cur), l.ssm_dt);
++    auto * g = ggml_mul(ctx0, ggml_softplus(ctx0, a), l.ssm_a);
++    g = ggml_reshape_4d(ctx0, g, hv, 1, nt, ns);
++    g = ggml_reshape_4d(ctx0, ggml_pad(ctx0, g, 0, m - 1, 0, 0), 1, hv, m*nt, ns);
++    auto * b = ggml_reshape_4d(ctx0, ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, cur)), 1, hv, m*nt, ns);
++    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, state_all, hparams.n_embd_s(), ns), sk, sv, hv, ns);
++    // Backends such as Hexagon only have a square delta net. Zero-padding the values up to the key size gives the same
++    // result: the added state rows start at zero and stay there, and the attention scale depends on the key size alone.
++    static const bool pad_square = getenv("LLAMA_GDN_SQUARE") != nullptr;
++    const bool square = pad_square && sv < sk;
++    if (square) {
++        v     = ggml_pad(ctx0, v, sk - sv, 0, 0, 0);
++        state = ggml_pad(ctx0, state, 0, sk - sv, 0, 0);
++    }
++    auto result = build_delta_net(q, k, v, g, b, state);
++    auto * out = result.first;
++    state = result.second;
++    if (square) {
++        state = ggml_cont(ctx0, ggml_view_4d(ctx0, state, sk, sv, hv, ns, state->nb[1], state->nb[2], state->nb[3], 0));
++    }
++    out = ggml_view_4d(ctx0, out, sv, hv, nt, ns, out->nb[1], m*out->nb[2], out->nb[3], (m - 1)*out->nb[2]);
++    const size_t offset = inp->mctx->get_head()*hparams.n_embd_s()*ggml_element_size(state_all);
++    auto * dst = ggml_view_2d(ctx0, state_all, hparams.n_embd_s(), ns, state_all->nb[1], offset);
++    ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, dst));
++    out = ggml_cont_2d(ctx0, out, vd, n_tokens);
++    out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
++    out = ggml_reshape_3d(ctx0, out, vd/hk, hk, n_tokens);
++    out = ggml_rms_norm(ctx0, out, hparams.f_norm_rms_eps);
++    out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, vd, n_tokens), l.ssm_norm);
++    return build_lora_mm(l.ssm_out, out);
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index 60c90651..39924cba 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -169,6 +169,51 @@ struct llm_build_rwkv7_base : public llm_graph_context {
+ // models
+ //
+ 
++struct llama_model_dory2 : public llama_model_base {
++    llama_model_dory2(const llama_model_params & params) : llama_model_base(params) {}
++
++    struct linear {
++        ggml_tensor * weight = nullptr;
++        ggml_tensor * bias = nullptr;
++    };
++
++    struct conditioning {
++        linear gamma, beta, gate, adapter_gate;
++        ggml_tensor * adapter_up = nullptr;
++        ggml_tensor * adapter_down = nullptr;
++    };
++
++    uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
++    uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
++    bool input_mixing = false;
++    std::string pattern;
++    std::vector<uint32_t> physical;
++    std::vector<uint32_t> cache_layer;
++    std::vector<conditioning> cond;
++    linear cond_up, cond_down, entry_gamma, entry_beta, exit_gate, input_mix, state_update;
++    ggml_tensor * entry_norm = nullptr;
++    ggml_tensor * state_alpha = nullptr;
++
++    uint32_t graph_nodes_per_tensor() const override { return 64; }
++    uint32_t n_layer_physical() const override { return pattern.size(); }
++    int layer_to_physical(int il) const override { return physical.at(il); }
++    memory_layers get_memory_layers(const llama_memory_params &, const llama_cparams &) const override;
++
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++
++    struct graph : public llm_build_delta_net_base {
++        const llama_model_dory2 & model;
++
++        graph(const llama_model_dory2 & model, const llm_graph_params & params);
++        ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
++        ggml_tensor * build_condition(float progress, float budget);
++        ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il);
++        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
++    };
++};
++
+ struct llama_model_llama : public llama_model_base {
+     llama_model_llama(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index f178c38a..df563107 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -2366,6 +2366,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+ 
+     const int64_t head_count;
+     const int64_t head_size;
++    const int64_t key_size;
+     const int64_t n_seq_tokens;
+     const int64_t n_seqs;
+     const bool    kda;
+@@ -2382,6 +2383,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+         if (n_slots > 0) {
+             s += "," + VAR_TO_STR(n_slots);
+         }
++        if (key_size != head_size) {
++            s += "," + VAR_TO_STR(key_size);
++        }
+         return s;
+     }
+ 
+@@ -2394,24 +2398,25 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+ 
+     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
+             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
+-            bool kda = false, int64_t n_slots = 0)
+-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+-          kda(kda), n_slots(n_slots) {}
++            bool kda = false, int64_t n_slots = 0, int64_t key_size = 0)
++        : type(type), head_count(head_count), head_size(head_size), key_size(key_size ? key_size : head_size),
++          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), n_slots(n_slots) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t S_k = key_size;
+         const int64_t S_v = head_size;
+         const int64_t H_v = head_count;
+         const int64_t H_k = head_count;
+-        const int64_t D   = S_v * S_v * H_v;
++        const int64_t D   = S_k * S_v * H_v;
+ 
+-        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
+-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, key_size, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, key_size, H_k, n_seq_tokens, n_seqs);
+         ggml_tensor * v = ggml_new_tensor_4d(ctx, type, head_size, H_v, n_seq_tokens, n_seqs);
+         ggml_set_name(q, "q");
+         ggml_set_name(k, "k");
+         ggml_set_name(v, "v");
+ 
+-        const int64_t g_ne0 = kda ? head_size : 1;
++        const int64_t g_ne0 = kda ? key_size : 1;
+         ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, H_v, n_seq_tokens, n_seqs);
+         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, H_v, n_seq_tokens, n_seqs);
+         ggml_set_name(g,     "g");
+@@ -2425,9 +2430,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+             ggml_set_name(s_copy,      "s_copy");
+             ggml_tensor * states_all  = ggml_get_rows(ctx, state_cache, s_copy);
+             ggml_tensor * states_view = ggml_view_2d(ctx, states_all, D, n_seqs, states_all->nb[1], 0);
+-            state = ggml_reshape_4d(ctx, states_view, head_size, head_size, H_v, n_seqs);
++            state = ggml_reshape_4d(ctx, states_view, key_size, head_size, H_v, n_seqs);
+         } else {
+-            state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H_v, n_seqs);
++            state = ggml_new_tensor_4d(ctx, type, key_size, head_size, H_v, n_seqs);
+         }
+         ggml_set_name(state, "state");
+ 
+@@ -2483,11 +2488,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+ 
+     uint64_t op_flops(ggml_tensor * t) override {
+         GGML_UNUSED(t);
++        const uint64_t S_k = key_size;
+         const uint64_t S_v = head_size;
+         const uint64_t H_v = head_count;
+         const uint64_t T   = n_seq_tokens;
+         const uint64_t B   = n_seqs;
+-        return (4ull*S_v + 2ull*S_v*S_v) * H_v * T * B;
++        return (4ull*S_v + 2ull*S_k*S_v) * H_v * T * B;
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+@@ -5349,6 +5355,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
++    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, 4, 2, false, 4, 64));
+ }
+ #ifdef _MSC_VER
+ #pragma optimize("", on)
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 23c7b3c9..87b77fed 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -8,6 +8,7 @@
+ #include "llama.h"
+ #include "llama-cpp.h"
+ #include "../src/llama-ext.h"
++#include "../src/llama-model.h"
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -339,7 +340,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+     uint32_t n_head  = 2;
+     uint32_t n_ff    = 384;
+     uint32_t n_layer = 2;
+-    if (arch == LLM_ARCH_LLAMA4) {
++    if (arch == LLM_ARCH_DORY2) {
++        n_layer = 5;
++    } else if (arch == LLM_ARCH_LLAMA4) {
+         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
+     } else if (arch == LLM_ARCH_MAION_CODER) {
+         n_head = 4;
+@@ -1087,6 +1090,23 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+     ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
+ 
++    if (arch == LLM_ARCH_DORY2) {
++        ms.add_kv(LLM_KV_INPUT_LAYER_COUNT, uint32_t(1));
++        ms.add_kv(LLM_KV_RECURRENT_LAYER_COUNT, uint32_t(3));
++        ms.add_kv(LLM_KV_OUTPUT_LAYER_COUNT, uint32_t(1));
++        ms.add_kv(LLM_KV_NUM_LOOPS, uint32_t(2));
++        ms.add_kv(LLM_KV_LAYER_PATTERN, "MM*--");
++        ms.add_kv(LLM_KV_RECURRENT_KV_CACHE_MODE, "per_loop");
++        ms.add_kv(LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE, uint32_t(16));
++        ms.add_kv(LLM_KV_LOOP_CONDITIONING_MAX_LOOPS, uint32_t(4));
++        ms.add_kv(LLM_KV_LOOP_ADAPTER_RANK, uint32_t(8));
++        ms.add_kv(LLM_KV_LOOP_INPUT_MIXING, true);
++        ms.add_kv(LLM_KV_SSM_INNER_SIZE, uint32_t(256));
++        ms.add_kv(LLM_KV_SSM_STATE_SIZE, uint32_t(64));
++        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(8));
++        ms.add_kv(LLM_KV_SSM_HOUSEHOLDER_COUNT, uint32_t(3));
++    }
++
+     for (uint32_t il = 0; il < n_layer; il++) {
+         ggml_tensor t;
+         memset(&t, 0, sizeof(ggml_tensor));
+@@ -1116,7 +1136,7 @@ static llama_model_ptr get_model(
+         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
+         const std::vector<ggml_backend_dev_t> & devs,
+         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
+-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false) {
++        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false, int n_gpu_layers = -1) {
+     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
+     llama_model_params model_params = llama_model_default_params();
+     model_params.progress_callback = silent_model_load_progress;
+@@ -1126,6 +1146,7 @@ static llama_model_ptr get_model(
+     model_params.devices = devs_copy.data();
+     model_params.split_mode = split_mode;
+     model_params.tensor_buft_overrides = tensor_buft_overrides;
++    model_params.n_gpu_layers = n_gpu_layers;
+     model_params.no_host = no_host;
+ 
+     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
+@@ -1587,6 +1608,80 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
+     return std::string(desc) + " (" + name + ")";
+ }
+ 
++static bool check_dory2_cache(const size_t seed, const float stdev, const std::vector<ggml_backend_dev_t> & devs) {
++    const auto tokens = get_tokens(16, 128, seed);
++    struct config {
++        uint32_t loops;
++        const char * cache_mode;
++        ggml_type type_kv;
++        int n_gpu_layers;
++    };
++    const config configs[] = {
++        { 1, "per_loop",  GGML_TYPE_F16,  -1 },
++        { 3, "per_loop",  GGML_TYPE_Q8_0,  3 },
++        { 3, "last_loop", GGML_TYPE_F16,   3 },
++        { 4, "last_loop", GGML_TYPE_Q8_0, -1 },
++    };
++    for (const auto & cfg : configs) {
++        auto metadata = get_gguf_ctx(LLM_ARCH_DORY2, false);
++        const LLM_KV kv(LLM_ARCH_DORY2);
++        gguf_set_val_u32(metadata.get(), kv(LLM_KV_NUM_LOOPS).c_str(), cfg.loops);
++        gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), cfg.cache_mode);
++        const auto run = [&](bool cpu, uint32_t n_ubatch) {
++            auto model = get_model(metadata.get(), nullptr, seed, stdev, cpu ? std::vector<ggml_backend_dev_t>{} : devs,
++                    LLAMA_SPLIT_MODE_LAYER, nullptr, false, false, cfg.n_gpu_layers);
++            if (llama_model_n_layer(model.get()) != 5 || llama_model_n_layer_offload(model.get()) != 5) {
++                throw std::runtime_error("physical layer count changed with loop count");
++            }
++            for (uint32_t loop = 1; loop < cfg.loops; ++loop) {
++                if (model->layers[2 + 3*loop].wq != model->layers[2].wq) {
++                    throw std::runtime_error("attention weights are not shared between loops");
++                }
++            }
++            auto params = llama_context_default_params();
++            params.n_ctx = 128;
++            params.n_threads = params.n_threads_batch = 4;
++            params.type_k = params.type_v = cfg.type_kv;
++            params.n_ubatch = n_ubatch;
++            llama_context_ptr ctx(llama_init_from_model(model.get(), params));
++            if (!ctx) {
++                throw std::runtime_error("failed to create Dory 2.0 cache context");
++            }
++            auto logits = get_logits(model.get(), ctx.get(), tokens);
++            common_batch batch(ctx.get());
++            batch.add(tokens.front(), tokens.size(), 0, true);
++            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++                throw std::runtime_error("failed to decode after Dory 2.0 prefill");
++            }
++            const float * next = llama_get_logits_ith(ctx.get(), 0);
++            logits.insert(logits.end(), next, next + llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
++            return logits;
++        };
++        // last_loop shares KV between passes, so compare the same token partition.
++        const auto reference = run(true, strcmp(cfg.cache_mode, "per_loop") == 0 ? 16 : 4);
++        const auto actual = run(false, 4);
++        const double error = nmse(reference, actual);
++        if (!(error <= 1e-4)) {
++            LOG_ERR("Dory 2.0 loops=%u cache=%s type=%s ngl=%d: NMSE %.2e\n", cfg.loops, cfg.cache_mode, ggml_type_name(cfg.type_kv), cfg.n_gpu_layers, error);
++            return false;
++        }
++        if (cfg.loops == 3 && strcmp(cfg.cache_mode, "last_loop") == 0) {
++            gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), "per_loop");
++            const auto per_loop = run(true, 4);
++            const auto per_loop_full = run(true, 16);
++            gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), "last_loop");
++            const auto last_loop_full = run(true, 16);
++            const size_t n_vocab = reference.size() / (tokens.size() + 1);
++            if (std::equal(reference.end() - n_vocab, reference.end(), per_loop.end() - n_vocab) ||
++                    !std::equal(per_loop_full.begin(), per_loop_full.end() - n_vocab, last_loop_full.begin())) {
++                LOG_ERR("Dory 2.0 cache modes must agree for a whole prompt and differ after chunked prefill\n");
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
+ static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+     struct user_data_t {
+         struct {
+@@ -1852,6 +1947,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+                             test_ok = false;
+                         }
+ 
++                        if (arch == LLM_ARCH_DORY2 && !check_dory2_cache(seed, stdev, dc.devs)) {
++                            test_ok = false;
++                            status_nmse = "\033[1;31mFAIL\033[0m (cache)";
++                        }
++
+                         // the k-pool layout is updated in place when drafts are rejected
+                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
+                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
+diff --git a/tests/test_conversion_fp8.py b/tests/test_conversion_fp8.py
+index 58280f99..c9eb3bb1 100644
+--- a/tests/test_conversion_fp8.py
++++ b/tests/test_conversion_fp8.py
+@@ -21,6 +21,7 @@ from safetensors.torch import save_file
+ 
+ from conversion.base import LazyTorchTensor, gguf
+ from conversion.deepseek import DeepseekV2Model
++from conversion.dory2 import Dory2Model
+ from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
+ from conversion.llama import LlamaModel
+ from conversion.nemotron import NemotronHModel
+@@ -894,6 +895,87 @@ class TestInkling2PackedConversion(unittest.TestCase):
+                     self.written_bytes(tensor, path / "tensor.bin")
+ 
+ 
++class TestDory2PerMatrixConversion(unittest.TestCase):
++    NVFP4 = "model.layers.0.mixer.q_proj.weight"
++    MXFP8 = "model.layers.0.mixer.out_proj.weight"
++    PLAIN = "model.layers.0.mixer.k_proj.weight"
++
++    def setUp(self):
++        self.formats = {self.NVFP4: "NVFP4", self.MXFP8: "MXFP8", self.PLAIN: "BF16"}
++        self.tensors = {
++            self.NVFP4: torch.arange(256, dtype=torch.uint8).reshape(4, 64),
++            self.NVFP4 + "_scale": torch.arange(1, 33).reshape(4, 8).to(torch.float8_e4m3fn),
++            self.NVFP4 + "_scale_2": torch.tensor(3e-4),
++            self.MXFP8: torch.arange(-256, 256).reshape(4, 128).to(torch.float8_e4m3fn),
++            self.MXFP8 + "_scale": torch.arange(120, 136, dtype=torch.uint8).reshape(4, 4),
++            self.PLAIN: torch.linspace(-1, 1, 512).reshape(4, 128).bfloat16(),
++        }
++
++    def convert(self, tensors, formats, ftype=gguf.LlamaFileType.MOSTLY_BF16, **kwargs):
++        hp = {"model_type": "dory2", "architectures": ["Dory2ForCausalLM"], "num_hidden_layers": 1,
++              "per_tensor_quantization": {"version": 1, "allocation": "quantization_allocation.json"}}
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        path = Path(directory.name)
++        (path / "quantization_allocation.json").write_text(json.dumps({"formats": formats}))
++        save_file(tensors, path / "model.safetensors")
++        model = Dory2Model(path, ftype, path / "out.gguf", hparams=hp, **kwargs)
++        model.prepare_tensors()
++        return model.gguf_writer.tensors[0]
++
++    def test_exact_conversion(self):
++        t = self.tensors
++        codes = torch.stack((t[self.NVFP4] & 15, t[self.NVFP4] >> 4), dim=-1).flatten(1)
++        e2m1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
++        qtype = gguf.GGMLQuantizationType
++        nv_scales = t[self.NVFP4 + "_scale"].float().repeat_interleave(16, -1)
++        mx_scales = torch.exp2(t[self.MXFP8 + "_scale"].float() - 127).repeat_interleave(32, -1)
++        expected = {
++            "blk.0.attn_q.weight": (qtype.NVFP4, e2m1[codes.long()] * nv_scales),
++            "blk.0.attn_q.scale": (qtype.F32, t[self.NVFP4 + "_scale_2"].reshape(1)),
++            "blk.0.ssm_out.weight": (qtype.BF16, t[self.MXFP8].float() * mx_scales),
++            "blk.0.attn_k.weight": (qtype.BF16, t[self.PLAIN].float()),
++        }
++        for eager in (False, True):
++            with self.subTest(eager=eager):
++                infos = self.convert(t, self.formats, eager=eager)
++                self.assertEqual(infos.keys(), expected.keys())
++                for name, (dtype, ref) in expected.items():
++                    info = infos[name]
++                    self.assertEqual(info.dtype, dtype, name)
++                    data = gguf.LazyNumpyTensor.to_eager(info.tensor)
++                    np.testing.assert_array_equal(gguf.dequantize(data, info.dtype), ref.numpy(), name)
++
++    def test_fp8_as_q8(self):
++        infos = self.convert(self.tensors, self.formats, fp8_as_q8=True)
++        self.assertEqual(infos["blk.0.ssm_out.weight"].dtype, gguf.GGMLQuantizationType.Q8_0)
++        self.assertEqual(infos["blk.0.attn_q.weight"].dtype, gguf.GGMLQuantizationType.NVFP4)
++        self.assertEqual(infos["blk.0.attn_k.weight"].dtype, gguf.GGMLQuantizationType.BF16)
++
++    def test_errors(self):
++        tensors, formats = self.tensors, self.formats
++        nv_scale = self.NVFP4 + "_scale"
++        mx_scale = self.MXFP8 + "_scale"
++        blocks = tensors[nv_scale].float()
++        # Zero weights would otherwise hide a reserved E8M0 exponent.
++        invalid_mx = {self.MXFP8: torch.zeros_like(tensors[self.MXFP8]), mx_scale: torch.full_like(tensors[mx_scale], 255)}
++        cases = (
++            ({}, formats, tensors | invalid_mx, "NaN E8M0"),
++            ({}, formats, tensors | {self.PLAIN: tensors[self.PLAIN].float()}, "BF16.*unexpected storage"),
++            ({}, formats, tensors | {nv_scale: (-blocks).to(torch.float8_e4m3fn)}, "nonnegative block scales"),
++            ({}, formats, tensors | {nv_scale: torch.full_like(blocks, float("nan")).to(torch.float8_e4m3fn)}, "finite nonnegative"),
++            ({}, formats, tensors | {self.NVFP4 + "_scale_2": torch.tensor(float("inf"))}, "invalid per-tensor scale"),
++            ({}, formats, {k: v for k, v in tensors.items() if k != mx_scale}, "missing its block scale"),
++            ({"ftype": gguf.LlamaFileType.MOSTLY_F16}, formats, tensors, "--outtype bf16"),
++            ({}, {k: v for k, v in formats.items() if k != self.PLAIN}, tensors, "does not match"),
++            ({}, formats | {self.PLAIN: "Q4"}, tensors, "Unsupported format"),
++            ({}, formats | {self.MXFP8: "NVFP4"}, tensors, "unexpected storage"),
++        )
++        for kwargs, case_formats, case_tensors, message in cases:
++            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
++                self.convert(case_tensors, case_formats, **kwargs)
++
++
+ class TestInkling2TextNames(unittest.TestCase):
+     """The checkpoint names (model.llm.*) and the transformers names (model.language_model.*) give the same GGUF tensors."""
+ 

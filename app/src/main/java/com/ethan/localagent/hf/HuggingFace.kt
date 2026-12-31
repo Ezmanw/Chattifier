@@ -197,6 +197,13 @@ class HuggingFace(private val http: OkHttpClient, private val prefs: Prefs) {
             )
             add(
                 Suggestion(
+                    "maternion/Nemotron-Labs-Dory2.0-4B-GGUF", "NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf",
+                    "NVIDIA Dory 2.0 4B", "NVIDIA's new thinker, strong at code for its size. English only, and slow because it thinks first. Experimental.",
+                    2_763_124_960, revision = "8741fc13ab9622777d0f4a7c7ca97c2ef20f0465",
+                ),
+            )
+            add(
+                Suggestion(
                     "unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
                     "Qwen3 4B Instruct · GGUF", "llama.cpp on your Adreno GPU. Great at tool calls for Code mode.", 2_497_280_000,
                 ),

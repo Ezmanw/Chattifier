@@ -70,7 +70,11 @@ data class ModelEntry(
     fun supports(backend: ComputeBackend): Boolean = when {
         kind == EngineKind.SPEECH -> backend == ComputeBackend.CPU
         kind == EngineKind.REALTIME -> backend == ComputeBackend.CPU || backend == ComputeBackend.NPU && com.ethan.localagent.engine.Hexagon.arch() != null
-        kind == EngineKind.GGUF -> backend != ComputeBackend.NPU
+        kind == EngineKind.GGUF -> when (backend) {
+            ComputeBackend.NPU -> com.ethan.localagent.engine.Hexagon.arch() != null
+            ComputeBackend.GPU -> !com.ethan.localagent.engine.GgufModel.isDory(fileName)
+            ComputeBackend.CPU -> true
+        }
         backend == ComputeBackend.NPU -> npuSoc != null && npuSoc.equals(Build.SOC_MODEL, ignoreCase = true)
         else -> !npuOnly && backend in backends
     }
@@ -81,8 +85,8 @@ data class ModelEntry(
     fun effectiveBackend(wanted: ComputeBackend): ComputeBackend = when {
         npuOnly -> ComputeBackend.NPU
         supports(wanted) -> wanted
-        // It has no GPU mode, so "GPU" means "the fast one".
-        kind == EngineKind.REALTIME && supports(ComputeBackend.NPU) -> ComputeBackend.NPU
+        // Some have no GPU mode (LFM3 Audio, Dory), so "GPU" means "the fast one".
+        kind != EngineKind.LITERT && !supports(ComputeBackend.GPU) && supports(ComputeBackend.NPU) -> ComputeBackend.NPU
         supports(ComputeBackend.GPU) -> ComputeBackend.GPU
         else -> ComputeBackend.CPU
     }

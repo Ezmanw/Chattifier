@@ -173,7 +173,9 @@ private fun backendBlurb(b: ComputeBackend, model: ModelEntry, engine: EngineSta
     return when (b) {
         ComputeBackend.CPU -> "Slowest and warmest, but works with most models.$now"
         ComputeBackend.GPU -> "Adreno GPU on your ${chipName()}. Fast, the best default.$now"
-        ComputeBackend.NPU -> if (model.supports(ComputeBackend.NPU)) {
+        ComputeBackend.NPU -> if (model.kind == com.ethan.localagent.data.EngineKind.GGUF && model.supports(ComputeBackend.NPU)) {
+            "Experimental: llama.cpp on your ${chipName()}'s NPU. Q4 files work best. If it can't run this one, it moves to the GPU or CPU.$now"
+        } else if (model.supports(ComputeBackend.NPU)) {
             "Hexagon NPU on your ${chipName()}. Fastest and easiest on the battery." +
                 (if (model.npuOnly) " This build was made for the NPU, so it always runs there." else "") + now
         } else {

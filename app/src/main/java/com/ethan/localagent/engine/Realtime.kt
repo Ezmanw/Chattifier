@@ -12,7 +12,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -28,8 +31,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -61,10 +66,12 @@ class RealtimeModel private constructor(private val http: OkHttpClient, private 
             add("-m"); add(model)
             add("--mmproj"); add(projector)
             add("--no-mmproj-offload")
-            add("-c"); add(contextTokens.toString())
+            // Two slots: the conversation, and the one that reads replies out in the male voice.
+            add("-c"); add((contextTokens * 3 / 2).toString())
             add("-t"); add((cores * 3 / 4).coerceIn(2, 6).toString())
-            add("-np"); add("1")
+            add("-np"); add("2")
             add("--jinja")
+            add("--reasoning"); add("off")
             if (backend == ComputeBackend.NPU) { add("--device"); add("HTP0"); add("-ngl"); add("99"); add("-fa"); add("on"); add("-b"); add("128") }
             else { add("--device"); add("none"); add("-ngl"); add("0") }
         }
@@ -96,10 +103,16 @@ class RealtimeSession(
     /** A reply that was interrupted still has events on the way; they mustn't leak into the next one. */
     @Volatile private var replying = false
     private var outputRate = 24_000
+    /**
+     * In a live conversation LFM3 ignores the voice it was asked for and answers as a woman. It does
+     * obey in its read-aloud mode, so for the male voice it answers in text and then speaks each
+     * sentence that way.
+     */
+    private var readAloud: String? = null
 
     override val alive: Boolean get() = !closed && serverAlive()
 
-    override fun send(turn: Turn): Flow<ReplyChunk> = flow {
+    override fun send(turn: Turn): Flow<ReplyChunk> = channelFlow {
         connect()
         if (replying) {
             post("response.cancel")
@@ -122,15 +135,42 @@ class RealtimeSession(
         }
         replying = true
         post("response.create")
+        val aloud = readAloud
+        val sentences = Channel<String>(Channel.UNLIMITED)
+        if (aloud != null) launch { for (s in sentences) speak(s, aloud) { send(ReplyChunk(audio = it, audioSampleRate = outputRate)) } }
+        val pending = StringBuilder()
         while (true) {
             val e = next()
             when (e.type()) {
-                "response.output_text.delta" -> emit(ReplyChunk(text = e.text("delta")))
-                "response.output_audio.delta" -> emit(ReplyChunk(audio = pcm16(Base64.decode(e.text("delta"), Base64.DEFAULT)), audioSampleRate = outputRate))
+                "response.output_text.delta" -> {
+                    send(ReplyChunk(text = e.text("delta")))
+                    if (aloud != null) { pending.append(e.text("delta")); while (true) sentences.send(takeSentence(pending) ?: break) }
+                }
+                "response.output_audio.delta" -> send(ReplyChunk(audio = pcm16(Base64.decode(e.text("delta"), Base64.DEFAULT)), audioSampleRate = outputRate))
                 "response.done" -> { replying = false; break }
             }
         }
+        if (pending.isNotBlank()) sentences.send(pending.toString().trim())
+        sentences.close()
     }.flowOn(Dispatchers.IO)
+
+    private suspend fun speak(text: String, voice: String, onAudio: suspend (FloatArray) -> Unit) = coroutineScope {
+        val body = buildJsonObject { put("input", text); put("voice", voice); put("stream", true); put("response_format", "pcm16") }
+        val call = client.newCall(Request.Builder().url("$baseUrl/tts").post(body.toString().toRequestBody("application/json".toMediaType())).build())
+        // Being interrupted has to stop the voice now, not at the end of the sentence.
+        val stop = launch { try { awaitCancellation() } finally { call.cancel() } }
+        try {
+            call.execute().use { r ->
+                if (!r.isSuccessful) throw fail(r.body.string().take(200))
+                val source = r.body.source()
+                while (!source.exhausted()) {
+                    source.request(9_600) // 0.2 s
+                    onAudio(pcm16(source.readByteArray(minOf(source.buffer.size, 9_600L) / 2 * 2)))
+                    if (source.buffer.size == 1L) break
+                }
+            }
+        } finally { stop.cancel() }
+    }
 
     private suspend fun connect() {
         if (socket != null) return
@@ -143,14 +183,12 @@ class RealtimeSession(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { finish(t.message ?: "The voice model stopped") }
         })
         awaitEvent("session.created")
-        val chosen = voice()
+        readAloud = voice().takeIf { it == "male" }
         post("session.update") {
             putJsonObject("session") {
-                put("instructions", "$VOICE_CHAT $instructions".trim())
-                putJsonArray("output_modalities") { add("text"); add("audio") }
-                putJsonObject("audio") { putJsonObject("input") { putJsonObject("format") { put("type", "audio/pcm"); put("rate", Media.SAMPLE_RATE) } }
-                    if (chosen.isNotEmpty()) putJsonObject("output") { put("voice", chosen) }
-                }
+                put("instructions", if (readAloud == null) "$VOICE_CHAT $instructions".trim() else instructions)
+                putJsonArray("output_modalities") { add("text"); if (readAloud == null) add("audio") }
+                putJsonObject("audio") { putJsonObject("input") { putJsonObject("format") { put("type", "audio/pcm"); put("rate", Media.SAMPLE_RATE) } } }
             }
         }
         val session = awaitEvent("session.updated")["session"] as? JsonObject
@@ -184,6 +222,16 @@ class RealtimeSession(
         /** The instruction LFM3 was trained with. Without it, it sometimes just repeats what you said. */
         private const val VOICE_CHAT = "Respond with interleaved text and audio."
         private const val CHUNK = 32_000 // one second
+
+        /** Takes the first finished sentence. Very short ones wait for the next: on their own, the voice is unreliable. */
+        internal fun takeSentence(b: StringBuilder): String? {
+            var i = 0
+            while (i < b.length - 1) {
+                if (b[i] in ".!?\n" && b[i + 1].isWhitespace() && i >= 24) { val s = b.substring(0, i + 1).trim(); b.delete(0, i + 2); return s }
+                i++
+            }
+            return null
+        }
 
         internal fun pcm16(b: ByteArray) = FloatArray(b.size / 2) { i -> ((b[i * 2].toInt() and 0xff) or (b[i * 2 + 1].toInt() shl 8)) / 32768f }
     }

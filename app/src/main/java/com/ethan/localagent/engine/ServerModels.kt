@@ -22,6 +22,21 @@ class GgufModel private constructor(
     override fun close() = server.close()
 
     companion object {
+        /** NVIDIA's looped model. "dory2" is a new architecture that the older llama.cpp refuses. */
+        fun isDory(fileName: String) = fileName.contains("dory", ignoreCase = true)
+
+        fun newArgs(model: String, projector: String?, contextTokens: Int, threads: Int, npu: Boolean, dory: Boolean): List<String> = buildList {
+            add("-m"); add(model)
+            projector?.let { add("--mmproj"); add(it); add("--no-mmproj-offload") }
+            add("-c"); add(contextTokens.toString())
+            add("-t"); add(threads.coerceAtMost(6).toString())
+            if (npu) { add("--device"); add("HTP0"); add("-ngl"); add("99"); add("-b"); add("128") }
+            else { add("--device"); add("none"); add("-ngl"); add("0") }
+            // It runs its middle layers this many times per word. NVIDIA suggests two: most of the gain, half the cost of four.
+            if (dory) { add("--override-kv"); add("dory2.num_loops=int:2") }
+            add("--jinja"); add("-np"); add("1")
+        }
+
         suspend fun load(context: Context, http: OkHttpClient, model: ModelEntry, backend: ComputeBackend, contextTokens: Int): GgufModel {
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8).let { (it * 3 / 4).coerceAtLeast(2) }
             val args = buildList {
@@ -36,7 +51,15 @@ class GgufModel private constructor(
                 add("-np"); add("1")
                 add("--cache-reuse"); add("256")
             }
-            val server = NativeServer(context, "libllama_server.so", args, model.name)
+            // The NPU and newer kinds of model need the newer llama.cpp. Everything else stays on the
+            // one that has the OpenCL (GPU) backend.
+            val dory = isDory(model.fileName)
+            if (dory && backend == ComputeBackend.GPU) error("This model can't use the GPU")
+            val npu = backend == ComputeBackend.NPU
+            val server = if (npu || dory) NativeServer(
+                context, "libllama_rt_server.so", newArgs(model.path, model.projectorPath, contextTokens, threads, npu, dory), model.name,
+                if (npu) mapOf("ADSP_LIBRARY_PATH" to context.applicationInfo.nativeLibraryDir, "LLAMA_GDN_SQUARE" to "1") else emptyMap(),
+            ) else NativeServer(context, "libllama_server.so", args, model.name)
             try { server.start(http) } catch (e: Exception) { server.close(); throw e }
             return GgufModel(context, http, model, server)
         }

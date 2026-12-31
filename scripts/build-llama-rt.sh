@@ -6,7 +6,9 @@ WS=$(mkdir -p "$1" && cd "$1" && pwd); OUT=$(cd "$(dirname "$0")/../app/src/main
 COMMIT=6ea86e8 # llama.cpp b13876
 IMAGE=ghcr.io/snapdragon-toolchain/arm64-android@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf
 [ -d "$WS/src" ] || git clone https://github.com/ggml-org/llama.cpp.git "$WS/src"
-git -C "$WS/src" checkout -q "$COMMIT"
+git -C "$WS/src" checkout -q --force "$COMMIT"
+# NVIDIA's Dory2 support (llama.cpp PR 32766) plus a square delta net, the only shape the NPU can run.
+git -C "$WS/src" apply "$(cd "$(dirname "$0")" && pwd)/llama-rt/dory2-npu.patch"
 docker run --rm -v "$WS:/ws" --platform linux/amd64 "$IMAGE" bash -euc '
 F="-march=armv8.2a+fp16+dotprod+i8mm -fvectorize -ffp-model=fast -fno-finite-math-only -flto -D_GNU_SOURCE"
 cmake -S /ws/src -B /ws/android -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake \

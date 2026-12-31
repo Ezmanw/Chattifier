@@ -99,7 +99,7 @@ class EngineManager(
         val st = state.value
         val dead = loadedModel?.alive == false
         // A crash on the NPU would only happen again, so give this model the CPU until the app restarts.
-        if (dead && model.kind == EngineKind.REALTIME && (st as? EngineState.Ready)?.backend == ComputeBackend.NPU) npuCrashed += model.id
+        if (dead && model.kind != EngineKind.LITERT && (st as? EngineState.Ready)?.backend == ComputeBackend.NPU) npuCrashed += model.id
         if (!dead && loadedModel != null && loadedKey == key && askedContext >= context0 && st is EngineState.Ready) return st
 
         val switching = loadedModel != null
@@ -125,8 +125,8 @@ class EngineManager(
                 contextTokens = tokens
                 val note = when {
                     backend == wanted || model.npuOnly -> null
-                    model.id in npuCrashed -> "The NPU stopped working with this model, so it's running on the CPU"
-                    errors.isNotEmpty() && model.kind == EngineKind.REALTIME -> "Running on the CPU. The NPU said: ${errors.first().take(160)}"
+                    model.id in npuCrashed -> "The NPU stopped working with this model, so it's running on ${backend.label}"
+                    errors.isNotEmpty() && model.kind != EngineKind.LITERT && wanted == ComputeBackend.NPU || errors.isNotEmpty() && model.kind == EngineKind.REALTIME -> "Running on ${backend.label}. The NPU said: ${errors.first().take(160)}"
                     model.kind == EngineKind.LITERT -> "${wanted.label} isn't available for this model, so it's running on ${backend.label}"
                     else -> "This model runs on ${backend.label}"
                 }
@@ -137,7 +137,7 @@ class EngineManager(
                     throw t
                 }
                 Log.w(TAG, "Loading ${model.name} on $backend failed", t)
-                errors += "${backend.label}: " + if (model.kind == EngineKind.LITERT) LoadErrors.explain(t, model) else t.message?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(if (model.kind == EngineKind.REALTIME) 4 else 1)?.joinToString("\n") ?: "$t"
+                errors += "${backend.label}: " + if (model.kind == EngineKind.LITERT) LoadErrors.explain(t, model) else t.message?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(if (backend == ComputeBackend.NPU) 4 else 1)?.joinToString("\n") ?: "$t"
             }
         }
         val msg = "Couldn't load ${model.name}.\n" + errors.joinToString("\n")

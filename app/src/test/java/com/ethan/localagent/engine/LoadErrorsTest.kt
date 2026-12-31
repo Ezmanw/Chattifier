@@ -29,6 +29,13 @@ class LoadErrorsTest {
         assertTrue(e, "Failed to create invocation context" in e && "Models tab" in e && "└" !in e)
     }
 
+    @Test fun `the voice reads whole sentences, never tiny ones alone`() {
+        val b = StringBuilder("Sure! A black hole is very heavy. It pulls")
+        assertEquals("Sure! A black hole is very heavy.", RealtimeSession.takeSentence(b))
+        assertEquals(null, RealtimeSession.takeSentence(b))
+        assertEquals("It pulls", b.toString())
+    }
+
     @Test fun `only driver lines are kept from the log`() {
         assertEquals("QnnDsp error 1002", LoadErrors.pick("W/View(12): slow\nE/QNN(12): QnnDsp error 1002\nE/QNN(12): QnnDsp error 1002"))
     }
