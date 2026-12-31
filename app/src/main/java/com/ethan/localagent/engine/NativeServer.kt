@@ -60,8 +60,10 @@ class NativeServer(
             .redirectErrorStream(true)
             .directory(context.cacheDir)
             .apply {
-                // Vendor GPU drivers (OpenCL) live outside our own library folder.
-                environment()["LD_LIBRARY_PATH"] = "$libDir:/vendor/lib64:/system/lib64"
+                // Vendor GPU drivers (OpenCL) live outside our own library folder. System comes before
+                // vendor: both have a libc++.so, and Android's own liblog.so won't link against an
+                // older vendor copy ("cannot locate symbol … __hash_memory").
+                environment()["LD_LIBRARY_PATH"] = "$libDir:/system/lib64:/vendor/lib64"
                 environment()["HOME"] = context.filesDir.absolutePath
                 environment()["TMPDIR"] = context.cacheDir.absolutePath
             }
