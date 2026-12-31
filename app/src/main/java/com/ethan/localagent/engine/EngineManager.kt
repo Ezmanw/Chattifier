@@ -87,7 +87,12 @@ class EngineManager(
         val model = modelArg ?: models.byId(settings.activeModelId) ?: models.models.value.firstOrNull()
             ?: throw IllegalStateException("No model installed yet. Get one from the Models tab.")
         val wanted = settings.backend
-        val chosen = if (model.npuOnly) minOf(settings.contextTokens, model.npuContext) else settings.contextTokens
+        val chosen = when {
+            model.npuOnly -> minOf(settings.contextTokens, model.npuContext)
+            // Plenty for a spoken chat, and it leaves room in the NPU's 3.5 GB window.
+            model.kind == EngineKind.REALTIME -> minOf(settings.contextTokens, 8_192)
+            else -> settings.contextTokens
+        }
         val context0 = if (model.npuOnly) chosen else maxOf(settings.contextTokens, minContext)
         val key = model.id to wanted
         val st = state.value
