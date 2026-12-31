@@ -13,6 +13,7 @@ import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.LogSeverity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -109,7 +110,9 @@ class EngineManager(
         for ((backend, tokens) in fallbackChain(model, wanted).flatMap { b -> listOf(context0, chosen, 4_096).filter { it <= context0 }.distinct().map { b to it } }) {
             _state.value = EngineState.Loading(model, backend)
             try {
-                loadedModel = withContext(Dispatchers.IO) {
+                // Once started, a load always finishes: abandoning it halfway would leak the model and
+                // look like a failure, just because the screen that asked for it was closed.
+                loadedModel = withContext(Dispatchers.IO + NonCancellable) {
                     when (model.kind) {
                         EngineKind.LITERT -> LiteRtModel.load(context, model, backend, tokens)
                         EngineKind.GGUF -> GgufModel.load(context, http, model, backend, tokens)
@@ -129,6 +132,10 @@ class EngineManager(
                 }
                 return EngineState.Ready(model, backend, note).also { _state.value = it }
             } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) {
+                    if (loadedModel == null) _state.value = EngineState.Idle
+                    throw t
+                }
                 Log.w(TAG, "Loading ${model.name} on $backend failed", t)
                 errors += "${backend.label}: " + if (model.kind == EngineKind.LITERT) LoadErrors.explain(t, model) else t.message?.lineSequence()?.filter { it.isNotBlank() }?.toList()?.takeLast(if (model.kind == EngineKind.REALTIME) 4 else 1)?.joinToString("\n") ?: "$t"
             }

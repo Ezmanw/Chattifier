@@ -61,7 +61,11 @@ fun ModelSheet(
     val scope = rememberCoroutineScope()
     val active = models.firstOrNull { it.id == settings.activeModelId } ?: models.firstOrNull()
     fun update(f: (Settings) -> Settings) = scope.launch { ctx.app.prefs.update(f) }
-    fun preload() = scope.launch { runCatching { ctx.app.engine.ensureLoaded() } }
+    /** Saves the choice first, then loads it. Runs outside this sheet, so closing it doesn't stop the load. */
+    fun switchTo(f: (Settings) -> Settings) {
+        val app = ctx.app
+        app.scope.launch { app.prefs.update(f); runCatching { app.engine.ensureLoaded() } }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
@@ -74,7 +78,7 @@ fun ModelSheet(
                         Text("${caps.joinToString(" · ")} · ${android.text.format.Formatter.formatShortFileSize(ctx, m.sizeBytes)}")
                     },
                     leadingContent = { RadioButton(selected = m.id == active?.id, onClick = null) },
-                    modifier = Modifier.clickable { update { it.copy(activeModelId = m.id) }; preload() },
+                    modifier = Modifier.clickable { switchTo { it.copy(activeModelId = m.id) } },
                     colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 )
             }
@@ -85,7 +89,7 @@ fun ModelSheet(
                 BackendSwitcher(
                     selected = settings.backend,
                     model = active,
-                    onSelect = { b -> update { it.copy(backend = b) }; preload() },
+                    onSelect = { b -> switchTo { it.copy(backend = b) } },
                     modifier = Modifier.padding(horizontal = 24.dp),
                 )
                 Text(
@@ -109,7 +113,8 @@ fun ModelSheet(
                     FilterChip(
                         selected = settings.contextTokens == n,
                         onClick = {
-                            scope.launch { ctx.app.prefs.update { it.copy(contextTokens = n) }; ctx.app.engine.unload(); runCatching { ctx.app.engine.ensureLoaded() } }
+                            val app = ctx.app
+                            app.scope.launch { app.prefs.update { it.copy(contextTokens = n) }; app.engine.unload(); runCatching { app.engine.ensureLoaded() } }
                         },
                         label = { Text("${n / 1024}K") },
                     )
